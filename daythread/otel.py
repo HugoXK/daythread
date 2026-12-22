@@ -1,8 +1,8 @@
-"""Local-only tracing core for Daythread.
+"""Local tracing core and explicit, bounded OTLP/HTTP JSON span export.
 
-Slice 1 of #113 records spans inside this process and stores them in the
-ordinary event ledger.  There is deliberately no exporter, network client or
-third-party dependency here: a span never leaves the machine.
+Local spans live in the ordinary event ledger.  Export is opt-in through
+``otel.endpoint`` and ``otel.allow_hosts``; it opens a socket only when
+``flush`` is called and never runs in a background thread.
 """
 
 from __future__ import annotations
@@ -13,11 +13,15 @@ import json
 import os
 import sqlite3
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
+from dataclasses import replace
 from typing import Any, Dict, List, Optional
 
-from . import dlp, ledger, obs
+from . import controls, dlp, ledger, net, obs
 from .db import canonical, get_setting, json_load, set_setting
-from .errors import NotFoundError, ValidationError
+from .errors import EgressDenied, NotFoundError, ValidationError
 
 # Keys a span may carry.  Free-text payload keys (prompt, message, body, ...)
 # are intentionally absent: those belong in the run ledger, not in telemetry.
@@ -49,6 +53,15 @@ DEFAULT_MAX_ATTRIBUTE_VALUE = 256
 SPANS_RECORDED = "otel.spans_recorded"
 SPANS_DROPPED = "otel.spans_dropped"
 ATTRIBUTES_DROPPED = "otel.attributes_dropped"
+DEFAULT_BATCH_SIZE = 100
+DEFAULT_BUFFER_MAX = 1000
+DEFAULT_TIMEOUT = 5.0
+TOKEN_ENV = "DAYTHREAD_OTEL_TOKEN"
+EXPORT_CURSOR = "otel.export_cursor"
+SPANS_EXPORTED = "otel.spans_exported"
+EXPORT_FAILURES = "otel.export_failures"
+BUFFER_DROPPED = "otel.buffer_dropped"
+EXPORT_MS = "otel.export_ms"
 
 _CURRENT_SPAN: contextvars.ContextVar[Optional["Span"]] = contextvars.ContextVar(
     "daythread_otel_current_span", default=None
@@ -108,7 +121,10 @@ def _counters(conn: sqlite3.Connection) -> Dict[str, float]:
     snapshot = obs.snapshot(conn)
     return {
         name: snapshot.get(name, 0.0)
-        for name in (SPANS_RECORDED, SPANS_DROPPED, ATTRIBUTES_DROPPED)
+        for name in (
+            SPANS_RECORDED, SPANS_DROPPED, ATTRIBUTES_DROPPED,
+            SPANS_EXPORTED, EXPORT_FAILURES, BUFFER_DROPPED, EXPORT_MS,
+        )
     }
 
 
@@ -126,6 +142,11 @@ def status(conn: sqlite3.Connection) -> Dict[str, Any]:
         "otel.spans_recorded": counters[SPANS_RECORDED],
         "otel.spans_dropped": counters[SPANS_DROPPED],
         "otel.attributes_dropped": counters[ATTRIBUTES_DROPPED],
+        "otel.spans_exported": counters[SPANS_EXPORTED],
+        "otel.export_failures": counters[EXPORT_FAILURES],
+        "otel.buffer_dropped": counters[BUFFER_DROPPED],
+        "otel.export_ms": counters[EXPORT_MS],
+        "export": _export_status(conn),
     }
 
 
@@ -147,6 +168,392 @@ def enable(conn: sqlite3.Connection) -> None:
 
 def disable(conn: sqlite3.Connection) -> None:
     set_enabled(conn, False)
+
+
+def _endpoint_setting(conn: sqlite3.Connection) -> str:
+    return (get_setting(conn, "otel.endpoint", "") or "").strip()
+
+
+def _public_endpoint(endpoint: str) -> str:
+    """Return ``endpoint`` without embedded credentials for display."""
+    try:
+        parts = urllib.parse.urlsplit(endpoint)
+        if parts.username is None and parts.password is None:
+            return endpoint
+        host = parts.hostname or ""
+        if ":" in host and not host.startswith("["):
+            host = "[{}]".format(host)
+        netloc = host
+        if parts.port is not None:
+            netloc = "{}:{}".format(netloc, parts.port)
+        return urllib.parse.urlunsplit(
+            (parts.scheme, netloc, parts.path, parts.query, parts.fragment)
+        )
+    except ValueError:
+        return ""
+
+
+def _allowed_hosts(conn: sqlite3.Connection) -> "tuple[str, ...]":
+    raw = (get_setting(conn, "otel.allow_hosts", "") or "").strip()
+    return tuple(
+        item.strip().lower().rstrip(".")
+        for item in raw.split(",")
+        if item.strip()
+    )
+
+
+def _token(conn: sqlite3.Connection) -> str:
+    env = (os.environ.get(TOKEN_ENV) or "").strip()
+    if env:
+        return env
+    return (get_setting(conn, "otel.token", "") or "").strip()
+
+
+def _bounded_int(conn: sqlite3.Connection, key: str, default: int, low: int, high: int) -> int:
+    raw = get_setting(conn, key)
+    if raw is None:
+        return default
+    message = "{} must be an integer between {} and {}".format(key, low, high)
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValidationError(message) from None
+    if not low <= value <= high:
+        raise ValidationError(message)
+    return value
+
+
+def _export_timeout(conn: sqlite3.Connection) -> float:
+    raw = get_setting(conn, "otel.timeout")
+    if raw is None:
+        return DEFAULT_TIMEOUT
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValidationError("otel.timeout must be 0.1..60 seconds") from None
+    if not 0.1 <= value <= 60:
+        raise ValidationError("otel.timeout must be 0.1..60 seconds")
+    return value
+
+
+def config(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Return the secret-free export configuration (no URL validation)."""
+    endpoint = _endpoint_setting(conn)
+    return {
+        "enabled": bool(endpoint),
+        "endpoint": _public_endpoint(endpoint),
+        "allow_hosts": list(_allowed_hosts(conn)),
+        "batch_size": _bounded_int(conn, "otel.batch_size", DEFAULT_BATCH_SIZE, 1, 1000),
+        "buffer_max": _bounded_int(conn, "otel.buffer_max", DEFAULT_BUFFER_MAX, 1, 100000),
+        "timeout": _export_timeout(conn),
+        "has_token": bool(_token(conn)),
+    }
+
+
+def _endpoint(conn: sqlite3.Connection) -> str:
+    endpoint = _endpoint_setting(conn)
+    try:
+        target = net.parse_url(endpoint, _policy(conn))
+    except EgressDenied as exc:
+        if exc.reason in ("invalid_url", "invalid_scheme"):
+            raise ValidationError(str(exc)) from None
+        if exc.reason == "plaintext_http" and not any(
+            net.host_matches(exc.host or "", item) for item in _allowed_hosts(conn)
+        ):
+            raise EgressDenied(
+                "otel endpoint host {!r} is not in otel.allow_hosts".format(exc.host),
+                reason="endpoint_not_allowlisted",
+                host=exc.host,
+            ) from None
+        raise
+    if not any(net.host_matches(target.host, item) for item in _allowed_hosts(conn)):
+        raise EgressDenied(
+            "otel endpoint host {!r} is not in otel.allow_hosts".format(target.host),
+            reason="endpoint_not_allowlisted",
+            host=target.host,
+        )
+    return endpoint
+
+
+def _policy(conn: sqlite3.Connection):
+    base = net.policy_from(conn)
+    return replace(
+        base,
+        allow_hosts=base.allow_hosts | frozenset(_allowed_hosts(conn)),
+    )
+
+
+def validate(conn: sqlite3.Connection) -> Dict[str, Any]:
+    """Validate settings and URL policy without opening a socket."""
+    cfg = config(conn)
+    if cfg["enabled"]:
+        _endpoint(conn)
+    return cfg
+
+
+def _refuse_reason(conn: sqlite3.Connection) -> Optional[str]:
+    if controls.safe_mode_enabled(conn):
+        return "safe_mode"
+    if controls.frozen(conn, "external"):
+        return "frozen"
+    return None
+
+
+def _cursor(conn: sqlite3.Connection) -> int:
+    return int(obs.snapshot(conn).get(EXPORT_CURSOR, 0.0))
+
+
+def _pending_count(conn: sqlite3.Connection, cursor: float) -> int:
+    return int(
+        conn.execute(
+            "SELECT COUNT(*) FROM events WHERE source = 'otel' "
+            "AND type = 'span' AND rowid > ?",
+            (cursor,),
+        ).fetchone()[0]
+    )
+
+
+def _export_rows(
+    conn: sqlite3.Connection, cursor: int, batch_size: int
+) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT rowid, payload FROM events WHERE source = 'otel' "
+        "AND type = 'span' AND rowid > ? ORDER BY rowid ASC LIMIT ?",
+        (cursor, batch_size),
+    ).fetchall()
+    return [{"rowid": row["rowid"], "payload": row["payload"]} for row in rows]
+
+
+def _advance_cursor(conn: sqlite3.Connection, cursor: int, skip: int) -> int:
+    row = conn.execute(
+        "SELECT rowid FROM events WHERE source = 'otel' AND type = 'span' "
+        "AND rowid > ? ORDER BY rowid ASC LIMIT 1 OFFSET ?",
+        (cursor, max(0, skip - 1)),
+    ).fetchone()
+    if row is None:
+        return cursor
+    new_cursor = int(row["rowid"])
+    obs.set_metric(conn, EXPORT_CURSOR, float(new_cursor))
+    return new_cursor
+
+
+def _record_failure(conn: sqlite3.Connection, exc: BaseException) -> None:
+    try:
+        obs.incr(conn, EXPORT_FAILURES, 1.0)
+    except Exception:  # noqa: BLE001 - telemetry must not break a flush
+        pass
+    try:
+        obs.get_logger(__name__).warning(
+            "otel export failed: %s", exc.__class__.__name__
+        )
+    except Exception:  # noqa: BLE001 - logging must not break a flush
+        pass
+
+
+def _any_value(value: Any) -> Dict[str, Any]:
+    if isinstance(value, bool):
+        return {"boolValue": value}
+    if isinstance(value, str):
+        return {"stringValue": value}
+    if isinstance(value, int):
+        return {"intValue": str(value)}
+    if isinstance(value, float):
+        return {"doubleValue": value}
+    return {"stringValue": canonical(value)}
+
+
+def _otlp_status(span: Dict[str, Any]) -> Dict[str, Any]:
+    status = span.get("status")
+    if status == "ok":
+        return {"code": 1}
+    return {
+        "code": 2,
+        "message": span.get("error_class") or status or "error",
+    }
+
+
+def otlp_payload(
+    conn: sqlite3.Connection, spans: List[Dict[str, Any]]
+) -> Dict[str, Any]:
+    """Map stored span payloads to the OTLP/HTTP JSON trace shape."""
+    records = []
+    for span in spans:
+        attributes = span.get("attributes")
+        if not isinstance(attributes, dict):
+            attributes = {}
+        record = {
+            "traceId": span.get("trace_id"),
+            "spanId": span.get("span_id"),
+            "name": span.get("name"),
+            "kind": 1,
+            "startTimeUnixNano": str(int(span.get("start_ns") or 0)),
+            "endTimeUnixNano": str(int(span.get("end_ns") or 0)),
+            "attributes": [
+                {"key": key, "value": _any_value(value)}
+                for key, value in sorted(attributes.items())
+            ],
+            "status": _otlp_status(span),
+        }
+        parent = span.get("parent_span_id")
+        if parent is not None:
+            record["parentSpanId"] = parent
+        records.append(record)
+    return {
+        "resourceSpans": [
+            {
+                "resource": {
+                    "attributes": [
+                        {
+                            "key": "service.name",
+                            "value": {"stringValue": _service_name(conn)},
+                        }
+                    ]
+                },
+                "scopeSpans": [
+                    {
+                        "scope": {"name": "daythread.otel", "version": "1"},
+                        "spans": records,
+                    }
+                ],
+            }
+        ]
+    }
+
+
+def _send(
+    conn: sqlite3.Connection,
+    rows: List[Dict[str, Any]],
+    cfg: Dict[str, Any],
+    opener,
+) -> None:
+    spans = [json_load(row["payload"]) for row in rows]
+    body = json.dumps(
+        otlp_payload(conn, spans), sort_keys=True, separators=(",", ":")
+    ).encode("utf-8")
+    headers = {"Content-Type": "application/json"}
+    token = _token(conn)
+    if token:
+        headers["Authorization"] = "Bearer {}".format(token)
+    request = urllib.request.Request(
+        cfg["endpoint"], data=body, headers=headers, method="POST"
+    )
+    response = (
+        opener(request)
+        if opener is not None
+        else net.open(request, timeout=cfg["timeout"], policy=_policy(conn))
+    )
+    status = int(getattr(response, "status", 200))
+    try:
+        if status >= 400:
+            raise urllib.error.HTTPError(
+                request.full_url, status, "HTTP {}".format(status), None, None
+            )
+        if hasattr(response, "read"):
+            response.read()
+    finally:
+        if hasattr(response, "close"):
+            response.close()
+
+
+def flush(conn: sqlite3.Connection, *, opener=None) -> Dict[str, Any]:
+    """Export the next bounded batch; failures and refusals never raise."""
+    result: Dict[str, Any] = {
+        "enabled": False,
+        "exported": 0,
+        "dropped": 0,
+        "cursor": _cursor(conn),
+        "error": None,
+        "refused": None,
+        "export_ms": 0.0,
+    }
+    if not _endpoint_setting(conn):
+        return result
+    result["enabled"] = True
+    try:
+        cfg = validate(conn)
+    except Exception as exc:  # noqa: BLE001 - config failures are reported
+        result["error"] = exc.__class__.__name__
+        _record_failure(conn, exc)
+        return result
+    refused = _refuse_reason(conn)
+    if refused is not None:
+        result["refused"] = refused
+        return result
+    cursor = result["cursor"]
+    try:
+        pending = _pending_count(conn, cursor)
+        if pending > cfg["buffer_max"]:
+            skip = pending - cfg["buffer_max"]
+            cursor = _advance_cursor(conn, cursor, skip)
+            result["cursor"] = cursor
+            result["dropped"] = skip
+            obs.incr(conn, BUFFER_DROPPED, float(skip))
+        rows = _export_rows(conn, cursor, cfg["batch_size"])
+        if not rows:
+            return result
+        started = time.perf_counter()
+        try:
+            _send(conn, rows, cfg, opener)
+        except Exception as exc:  # noqa: BLE001 - one failed send is isolated
+            elapsed = round((time.perf_counter() - started) * 1000.0, 3)
+            result["export_ms"] = elapsed
+            result["error"] = exc.__class__.__name__
+            _record_failure(conn, exc)
+            try:
+                obs.set_metric(conn, EXPORT_MS, float(elapsed))
+            except Exception:  # noqa: BLE001 - telemetry must not break a flush
+                pass
+            return result
+        elapsed = round((time.perf_counter() - started) * 1000.0, 3)
+        new_cursor = int(rows[-1]["rowid"])
+        obs.set_metric(conn, EXPORT_CURSOR, float(new_cursor))
+        obs.incr(conn, SPANS_EXPORTED, float(len(rows)))
+        obs.set_metric(conn, EXPORT_MS, float(elapsed))
+        result["cursor"] = new_cursor
+        result["exported"] = len(rows)
+        result["export_ms"] = elapsed
+    except Exception as exc:  # noqa: BLE001 - a flush must not break the caller
+        result["error"] = exc.__class__.__name__
+        _record_failure(conn, exc)
+    return result
+
+
+def _fallback_export_config(conn: sqlite3.Connection) -> Dict[str, Any]:
+    endpoint = _endpoint_setting(conn)
+    return {
+        "enabled": bool(endpoint),
+        "endpoint": _public_endpoint(endpoint),
+        "allow_hosts": list(_allowed_hosts(conn)),
+        "batch_size": DEFAULT_BATCH_SIZE,
+        "buffer_max": DEFAULT_BUFFER_MAX,
+        "timeout": DEFAULT_TIMEOUT,
+        "has_token": bool(_token(conn)),
+    }
+
+
+def _export_status(conn: sqlite3.Connection) -> Dict[str, Any]:
+    cursor = float(obs.snapshot(conn).get(EXPORT_CURSOR, 0.0))
+    try:
+        cfg = validate(conn)
+        error = None
+        refused = _refuse_reason(conn) if cfg["enabled"] else None
+    except Exception as exc:  # noqa: BLE001 - status reports, it does not raise
+        cfg = _fallback_export_config(conn)
+        error = (
+            str(exc)
+            if isinstance(exc, ValidationError)
+            else exc.__class__.__name__
+        )
+        refused = None
+    cfg.update(
+        {
+            "pending": _pending_count(conn, cursor),
+            "export_cursor": cursor,
+            "refused": refused,
+            "error": error,
+        }
+    )
+    return cfg
 
 
 def _bump(conn: sqlite3.Connection, name: str, amount: float = 1.0) -> None:

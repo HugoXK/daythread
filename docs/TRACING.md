@@ -1,10 +1,10 @@
-# Local tracing (slice 1)
+# Local tracing and opt-in OTLP export
 
 Daythread can record local spans for runs, steps, tools, policy evaluations and
-approval waits. It is a local diagnostic: no span leaves the machine. Slice 1
-has no exporter, endpoint, headers, sampling or network socket. Span data is
-stored as ordinary rows in the existing `events` ledger, so there is no new
-table and no schema migration.
+approval waits. Spans stay in the local `events` ledger until an explicit,
+opt-in flush sends a bounded batch over OTLP/HTTP JSON. There is no background
+exporter, automatic flush or third-party dependency. Span data uses the
+existing `events` ledger, so there is no new table and no schema migration.
 
 ## Span model
 
@@ -65,9 +65,13 @@ audit rows, which avoids recursion.
 ## Settings and disabled mode
 
 The settings are `otel.enabled` (default `false`), `otel.service_name` (default
-`daythread`), `otel.max_attributes` (default 32) and `otel.max_attribute_value`
-(default 256). Invalid values raise `ValidationError` when read; slice 1 has no
-`otel.endpoint`, `otel.sample_ratio` or `otel.headers`.
+`daythread`), `otel.max_attributes` (default 32), `otel.max_attribute_value`
+(default 256), `otel.endpoint` (default empty), `otel.allow_hosts` (default
+empty), `otel.token` (default empty; `DAYTHREAD_OTEL_TOKEN` wins when set),
+`otel.batch_size` (default 100, 1..1000), `otel.buffer_max` (default 1000,
+1..100000) and `otel.timeout` (default 5.0, 0.1..60 seconds). Invalid values
+raise `ValidationError` when read. `otel.enabled` controls local span
+recording only; export is enabled solely by a non-empty `otel.endpoint`.
 
 When tracing is disabled, span creation is a single boolean/null check: no ids
 are allocated, no context is pushed, no events or metrics are written and no
@@ -75,6 +79,52 @@ socket is opened. A run executes exactly as it did before tracing existed. The
 executed step payload gains additive `trace_id` and `span_id` correlation keys
 only when tracing is enabled. Toggling tracing writes the `otel.enabled` or
 `otel.disabled` audit row with actor `user`.
+
+## OTLP/HTTP JSON export (slice 2a)
+
+A non-empty `otel.endpoint` enables export. It must be an `http`/`https` URL
+with a host; malformed URLs and other schemes raise `ValidationError`. The host
+must match `otel.allow_hosts`, a comma-separated list that is trimmed,
+lower-cased and stripped of trailing dots. Loopback hosts are not implicit;
+name `127.0.0.1` or `localhost` to permit one. URLs embedding
+`user:password@` credentials are refused with `EgressDenied`
+(`credentials_in_url`); an unlisted host is refused with `EgressDenied` naming
+the host and `otel.allow_hosts`. `validate` checks these rules and opens no
+socket.
+
+`otel.token`, or `DAYTHREAD_OTEL_TOKEN` when set, becomes
+`Authorization: Bearer <token>` only when non-empty. The token never appears in
+results, status, errors or logs. `flush(conn, *, opener=None)` is the only
+export entry point. With no endpoint it returns `enabled=false` and opens
+nothing. Safe mode refuses with `refused="safe_mode"`; an external freeze
+refuses with `"frozen"`. A refusal opens no socket, leaves the cursor and
+counters unchanged and returns `export_ms=0.0`. Configuration failures are
+caught, counted and returned as `error`; sockets and HTTP errors are isolated
+the same way and are never raised.
+
+The existing `events` rows (`source='otel'`, `type='span'`) are the queue and
+`otel.export_cursor` is the last exported rowid. Each successful flush exports
+at most `otel.batch_size` pending rows in rowid order. If more than
+`otel.buffer_max` are pending, the oldest excess is skipped before sending,
+the cursor advances past it, and `otel.buffer_dropped` increases; skipped rows
+stay in the local ledger. `otel.spans_exported` adds the sent span count,
+`otel.export_failures` adds one per failed flush, and `otel.export_ms` records
+the last send attempt in milliseconds (three decimals). A failed send records
+`error` as the exception class and leaves the cursor before that batch, so a
+later flush sends the same rows.
+
+The payload follows OTLP/HTTP JSON: one `resourceSpans` entry with
+`service.name`, scope `daythread.otel` version `1`, and one span per row with
+`traceId`, `spanId`, optional `parentSpanId`, `name`, `kind: 1`,
+`startTimeUnixNano`/`endTimeUnixNano` as decimal strings, attributes sorted by
+key with `stringValue`, `intValue`, `doubleValue` or `boolValue` (other values
+use canonical JSON as `stringValue`), and status code `1` for `ok`, otherwise
+code `2` with `error_class`/status as `message`. The request is
+`Content-Type: application/json`; the token is not part of the payload.
+
+There is no background thread, automatic export, CLI export command or
+`dt otel test` in slice 2a; those remain slice 2b. `dt otel status` reports the
+export block and the four export counters without the token.
 
 ## Persistence and verification
 
@@ -103,7 +153,12 @@ status and allowlisted attributes; a run without spans exits 0 and prints
 
 ## Limits
 
-- Spans are local and are not exported.
+- Spans stay local until an explicit `flush`; there is no automatic or
+  background export.
+- Rows skipped by the bounded queue leave export consideration but remain in
+  the local ledger.
+- Sampling, per-export headers, CLI export, background flush and
+  `dt otel test` are slice 2b and are not present here.
 - The runtime's step execution path is instrumented for both sequential and
   parallel workers. A context does not automatically cross into threads that a
   tool starts itself.

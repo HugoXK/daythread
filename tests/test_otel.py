@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -11,9 +12,9 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from daythread import cli, ledger, obs, otel, runtime
+from daythread import cli, compliance, controls, ledger, obs, otel, runtime
 from daythread.db import canonical, connect, init_db, set_setting
-from daythread.errors import ValidationError
+from daythread.errors import EgressDenied, ValidationError
 
 TRACE_ID = "a" * 32
 HEX16 = re.compile(r"^[0-9a-f]{16}$")
@@ -389,6 +390,276 @@ class OtelRuntimeTest(unittest.TestCase):
         code, out, _ = self._cli("otel", "trace", untraced["id"])
         self.assertEqual(code, 0)
         self.assertIn("no spans recorded", out)
+
+
+class _FakeResponse:
+    def __init__(self, status=200):
+        self.status = status
+
+    def read(self, *args):
+        return b""
+
+    def close(self):
+        pass
+
+
+class _Opener:
+    def __init__(self, *responses):
+        self.responses = list(responses) or [_FakeResponse(200)]
+        self.requests = []
+
+    def __call__(self, request):
+        self.requests.append(request)
+        response = self.responses.pop(0) if len(self.responses) > 1 else self.responses[0]
+        if isinstance(response, BaseException):
+            raise response
+        return response
+
+
+class OtelExportTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        set_setting(self.conn, "otel.enabled", "true")
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _configure(self, endpoint="https://collector.example.test/v1/traces", hosts="collector.example.test", **settings):
+        set_setting(self.conn, "otel.endpoint", endpoint)
+        set_setting(self.conn, "otel.allow_hosts", hosts)
+        for key, value in settings.items():
+            set_setting(self.conn, "otel." + key, str(value))
+        self.conn.commit()
+
+    def _span_rows(self):
+        rows = self.conn.execute(
+            "SELECT rowid, payload FROM events WHERE source = 'otel' AND type = 'span' ORDER BY rowid"
+        ).fetchall()
+        return [{"rowid": row["rowid"], "span": json.loads(row["payload"])} for row in rows]
+
+    def _record(self, run_id):
+        with otel.span(self.conn, "run", trace_id=TRACE_ID, parent_span_id=None, attributes={"run.id": run_id}) as span:
+            pass
+        return span.span_id
+
+    def test_disabled_export_opens_no_socket_and_status_is_secret_free(self):
+        setting_token, env_token = "setting-token-123", "env-token-456"
+        set_setting(self.conn, "otel.token", setting_token)
+        self.conn.commit()
+        opener = mock.Mock(side_effect=AssertionError("socket opened"))
+        with mock.patch.dict(os.environ, {"DAYTHREAD_OTEL_TOKEN": env_token}):
+            result = otel.flush(self.conn, opener=opener)
+            status = otel.status(self.conn)
+        self.assertEqual(result, {"enabled": False, "exported": 0, "dropped": 0, "cursor": 0, "error": None, "refused": None, "export_ms": 0.0})
+        self.assertTrue(status["export"]["has_token"])
+        for text in (json.dumps(result), json.dumps(status)):
+            self.assertNotIn(setting_token, text)
+            self.assertNotIn(env_token, text)
+        evidence = compliance.evidence(self.conn, self.home)
+        self.assertNotIn("otel.token", evidence["settings"])
+        self.assertNotIn(setting_token, json.dumps(evidence))
+
+    def test_flush_exports_otlp_trace_shape_in_batches(self):
+        token = "otel-secret-token-123"
+        self._configure(token=token, batch_size=2)
+        with mock.patch.dict(os.environ, {"DAYTHREAD_OTEL_TOKEN": ""}):
+            with otel.span(self.conn, "run", trace_id=TRACE_ID, parent_span_id=None, attributes={"run.id": "run-1"}) as run:
+                with otel.span(self.conn, "step", attributes={"step.id": "s1"}) as step:
+                    try:
+                        with otel.span(self.conn, "tool", attributes={"tool.name": "note.write"}):
+                            raise ValueError("boom")
+                    except ValueError:
+                        pass
+            with otel.span(self.conn, "policy.evaluate", trace_id=TRACE_ID, parent_span_id=run.span_id, attributes={"policy.risk": "low", "policy.decision": "allow"}):
+                pass
+            rows = self._span_rows()
+            opener = _Opener(_FakeResponse(200))
+            first = otel.flush(self.conn, opener=opener)
+            second = otel.flush(self.conn, opener=opener)
+            third = otel.flush(self.conn, opener=opener)
+            status = otel.status(self.conn)
+        self.assertEqual((first["exported"], first["cursor"]), (2, rows[1]["rowid"]))
+        self.assertEqual((second["exported"], second["cursor"]), (2, rows[3]["rowid"]))
+        self.assertEqual((third["exported"], third["cursor"], third["export_ms"]), (0, second["cursor"], 0.0))
+        self.assertEqual(len(opener.requests), 2)
+        for request in opener.requests:
+            self.assertEqual(request.get_header("Content-type"), "application/json")
+            self.assertEqual(request.get_header("Authorization"), "Bearer " + token)
+        for text in (json.dumps(first), json.dumps(second), json.dumps(status)):
+            self.assertNotIn(token, text)
+            self.assertNotIn("Authorization", text)
+        spans = []
+        for request in opener.requests:
+            resource = json.loads(request.data)["resourceSpans"][0]
+            self.assertEqual(resource["resource"]["attributes"], [{"key": "service.name", "value": {"stringValue": "daythread"}}])
+            self.assertEqual(resource["scopeSpans"][0]["scope"], {"name": "daythread.otel", "version": "1"})
+            spans.extend(resource["scopeSpans"][0]["spans"])
+        self.assertEqual(len(spans), 4)
+        by_name = {span["name"]: span for span in spans}
+        for span in spans:
+            self.assertEqual((span["kind"], span["traceId"]), (1, TRACE_ID))
+            self.assertRegex(span["spanId"], HEX16)
+            self.assertTrue(span["startTimeUnixNano"].isdigit() and span["endTimeUnixNano"].isdigit())
+        self.assertEqual([by_name[name].get("parentSpanId") for name in ("run", "step", "tool", "policy.evaluate")], [None, run.span_id, step.span_id, run.span_id])
+        self.assertEqual((by_name["tool"]["status"], by_name["run"]["status"]), ({"code": 2, "message": "ValueError"}, {"code": 1}))
+        snapshot = obs.snapshot(self.conn)
+        self.assertEqual((snapshot["otel.spans_exported"], snapshot.get("otel.export_failures", 0.0), snapshot["otel.export_cursor"]), (4, 0.0, rows[3]["rowid"]))
+
+    def test_otel_attributes_mapping_and_redaction(self):
+        self._configure()
+        secret = "ghp_" + "A" * 36
+        with otel.span(self.conn, "run", trace_id=TRACE_ID, parent_span_id=None, attributes={
+            "run.id": "run-1", "tokens.in": 12, "cost.usd": 0.25, "approval.required": True,
+            "taint": ["untrusted", 1], "step.id": {"b": 2, "a": 1}, "policy.rule_id": None,
+            "tool.name": secret, "prompt": "SECRET_PROMPT", "message": "SECRET_MESSAGE",
+        }):
+            pass
+        opener = _Opener(_FakeResponse(200))
+        result = otel.flush(self.conn, opener=opener)
+        self.assertEqual(result["exported"], 1)
+        text = opener.requests[0].data.decode("utf-8")
+        for raw in (secret, "SECRET_PROMPT", "SECRET_MESSAGE"):
+            self.assertNotIn(raw, text)
+        document = json.loads(text)
+        span = document["resourceSpans"][0]["scopeSpans"][0]["spans"][0]
+        values = {item["key"]: item["value"] for item in span["attributes"]}
+        for key, value in [
+            ("run.id", {"stringValue": "run-1"}),
+            ("tokens.in", {"intValue": "12"}),
+            ("cost.usd", {"doubleValue": 0.25}),
+            ("approval.required", {"boolValue": True}),
+            ("taint", {"stringValue": canonical(["untrusted", 1])}),
+            ("step.id", {"stringValue": canonical({"b": 2, "a": 1})}),
+            ("policy.rule_id", {"stringValue": "null"}),
+        ]:
+            self.assertEqual(values[key], value)
+        self.assertNotIn("prompt", values)
+        self.assertNotIn("message", values)
+        keys = [item["key"] for item in span["attributes"]]
+        self.assertEqual(keys, sorted(keys))
+        self.assertEqual(set(values), set(self._span_rows()[0]["span"]["attributes"]))
+
+    def test_bounded_queue_drops_oldest_and_keeps_local_rows(self):
+        self._configure(buffer_max=2, batch_size=100)
+        for index in range(3):
+            self._record("run-{}".format(index))
+        rows = self._span_rows()
+        opener = _Opener(_FakeResponse(200))
+        result = otel.flush(self.conn, opener=opener)
+        self.assertEqual((result["exported"], result["dropped"], result["cursor"]), (2, 1, rows[2]["rowid"]))
+        document = json.loads(opener.requests[0].data)
+        span_ids = [span["spanId"] for span in document["resourceSpans"][0]["scopeSpans"][0]["spans"]]
+        self.assertEqual(span_ids, [rows[1]["span"]["span_id"], rows[2]["span"]["span_id"]])
+        snapshot = obs.snapshot(self.conn)
+        self.assertEqual((snapshot["otel.buffer_dropped"], snapshot["otel.spans_exported"]), (1, 2))
+        again = otel.flush(self.conn, opener=opener)
+        self.assertEqual((again["exported"], again["dropped"], again["cursor"]), (0, 0, result["cursor"]))
+        self.assertEqual((len(opener.requests), len(self._span_rows())), (1, 3))
+
+    def test_export_failure_is_isolated_and_retries(self):
+        token = "otel-secret-token-123"
+        self._configure(token=token)
+        with mock.patch.dict(os.environ, {"DAYTHREAD_OTEL_TOKEN": ""}):
+            for index in range(3):
+                self._record("run-{}".format(index))
+            first = otel.flush(self.conn, opener=_Opener(OSError("collector down " + token)))
+            self.assertEqual((first["exported"], first["error"], first["cursor"]), (0, "OSError", 0))
+            self.assertGreaterEqual(first["export_ms"], 0.0)
+            self.assertNotIn("collector down", json.dumps(first))
+            self.assertNotIn(token, json.dumps(first) + json.dumps(otel.status(self.conn)))
+            self.assertEqual(obs.snapshot(self.conn).get("otel.export_failures"), 1.0)
+            self._record("run-after-failure")
+            second = otel.flush(self.conn, opener=_Opener(_FakeResponse(200)))
+            self.assertEqual((second["exported"], second["error"], second["cursor"]), (4, None, self._span_rows()[-1]["rowid"]))
+            self._record("run-http")
+            baseline = second["cursor"]
+            third = otel.flush(self.conn, opener=_Opener(_FakeResponse(500)))
+            self.assertEqual((third["exported"], third["error"], third["cursor"]), (0, "HTTPError", baseline))
+            self.assertGreaterEqual(third["export_ms"], 0.0)
+            self.assertEqual(obs.snapshot(self.conn).get("otel.export_failures"), 2.0)
+            self.assertEqual(otel.flush(self.conn, opener=_Opener(_FakeResponse(200)))["exported"], 1)
+
+    def test_endpoint_allowlist_credentials_and_loopback_opt_in(self):
+        opener = _Opener(AssertionError("socket"))
+        self._configure(hosts="other.example.test")
+        with self.assertRaises(EgressDenied) as denied:
+            otel.validate(self.conn)
+        self.assertIn("collector.example.test", str(denied.exception))
+        self.assertIn("otel.allow_hosts", str(denied.exception))
+        self.assertEqual(otel.flush(self.conn, opener=opener)["error"], "EgressDenied")
+        self.assertEqual(obs.snapshot(self.conn).get("otel.export_failures"), 1.0)
+        password = "pw-secret-123"
+        self._configure(endpoint="https://user:{}@collector.example.test/v1/traces".format(password))
+        with self.assertRaises(EgressDenied) as credentials:
+            otel.validate(self.conn)
+        self.assertEqual(credentials.exception.reason, "credentials_in_url")
+        self.assertNotIn(password, str(credentials.exception))
+        result = otel.flush(self.conn, opener=opener)
+        self.assertEqual(result["error"], "EgressDenied")
+        for text in (json.dumps(result), json.dumps(otel.status(self.conn))):
+            self.assertNotIn(password, text)
+        for endpoint in ("ftp://collector.example.test/v1/traces", "not a url"):
+            self._configure(endpoint=endpoint)
+            with self.assertRaises(ValidationError):
+                otel.validate(self.conn)
+            self.assertEqual(otel.flush(self.conn, opener=opener)["error"], "ValidationError")
+        self._configure(endpoint="http://127.0.0.1:4318/v1/traces", hosts="127.0.0.1")
+        with mock.patch("daythread.net.open", side_effect=AssertionError("socket")):
+            config = otel.validate(self.conn)
+        self.assertEqual(config["endpoint"], "http://127.0.0.1:4318/v1/traces")
+        self._configure(endpoint="http://127.0.0.1:4318/v1/traces", hosts="")
+        with self.assertRaises(EgressDenied) as local:
+            otel.validate(self.conn)
+        self.assertIn("otel.allow_hosts", str(local.exception))
+        self.assertEqual(len(opener.requests), 0)
+
+    def test_freeze_and_safe_mode_refuse_flush_without_counting_failure(self):
+        self._configure()
+        for index in range(2):
+            self._record("run-{}".format(index))
+        controls.freeze(self.conn, "external", "incident drill")
+        opener = _Opener(AssertionError("socket"))
+        result = otel.flush(self.conn, opener=opener)
+        self.assertEqual((result["refused"], result["exported"], result["error"]), ("frozen", 0, None))
+        self.assertEqual(otel.status(self.conn)["export"]["refused"], "frozen")
+        self.assertEqual((len(opener.requests), obs.snapshot(self.conn).get("otel.export_failures", 0.0)), (0, 0.0))
+        controls.unfreeze(self.conn, "external")
+        self.assertEqual(otel.flush(self.conn, opener=_Opener(_FakeResponse(200)))["exported"], 2)
+        controls.enter_safe_mode(self.conn)
+        self._record("run-safe")
+        cursor = obs.snapshot(self.conn)["otel.export_cursor"]
+        opener = _Opener(AssertionError("socket"))
+        result = otel.flush(self.conn, opener=opener)
+        self.assertEqual((result["refused"], len(opener.requests)), ("safe_mode", 0))
+        snapshot = obs.snapshot(self.conn)
+        self.assertEqual((snapshot["otel.export_cursor"], snapshot.get("otel.export_failures", 0.0)), (cursor, 0.0))
+        self.assertEqual(otel.status(self.conn)["export"]["refused"], "safe_mode")
+        controls.leave_safe_mode(self.conn, confirm=True)
+        self.assertEqual(otel.flush(self.conn, opener=_Opener(_FakeResponse(200)))["exported"], 1)
+
+    def test_invalid_export_settings_are_refused(self):
+        self._configure()
+        opener = _Opener(AssertionError("socket"))
+        failures = 0.0
+        for key, bad, good in (("batch_size", "0", "100"), ("buffer_max", "0", "1000"), ("timeout", "999", "5.0")):
+            set_setting(self.conn, "otel." + key, bad)
+            self.conn.commit()
+            with self.assertRaises(ValidationError) as raised:
+                otel.validate(self.conn)
+            self.assertIn("otel." + key, str(raised.exception))
+            result = otel.flush(self.conn, opener=opener)
+            self.assertEqual((result["error"], result["exported"], result["refused"]), ("ValidationError", 0, None))
+            failures += 1
+            self.assertEqual(obs.snapshot(self.conn).get("otel.export_failures"), failures)
+            self.assertIn("otel." + key, otel.status(self.conn)["export"]["error"])
+            set_setting(self.conn, "otel." + key, good)
+            self.conn.commit()
+        self.assertEqual(len(opener.requests), 0)
 
 
 if __name__ == "__main__":
