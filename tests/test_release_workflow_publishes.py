@@ -66,11 +66,20 @@ REQUIRED_RELEASE_ASSETS = (
     BUNDLE_SUMS,
     BUNDLE_PROVENANCE,
 )
-# Verbatim from the accepted review ruling: the first line of an unsigned
-# release's body, and it must be there before the release turns public.
+# First line of an unsigned release's body when the generator provenance and
+# its cosign bundle are attached. The marker must distinguish the repo-side
+# signing gap from the provenance that is attached.
 UNSIGNED_MARKER = (
-    "UNSIGNED \u2014 built without DAYTHREAD_SIGNING_KEY; cryptographic provenance "
-    "(attestation) is not available for this release."
+    "UNSIGNED \u2014 built without DAYTHREAD_SIGNING_KEY; no Ed25519 manifest signature "
+    "and no attestation.json were produced. The generator provenance "
+    "daythread.intoto.jsonl and its cosign bundle daythread.intoto.jsonl.sigstore.json "
+    "are attached."
+)
+# First line when the generator provenance or its cosign bundle is missing.
+UNSIGNED_MARKER_MISSING_PROVENANCE = (
+    "UNSIGNED \u2014 built without DAYTHREAD_SIGNING_KEY; no Ed25519 manifest signature "
+    "and no attestation.json were produced. The generator provenance or its cosign "
+    "bundle is missing from this release."
 )
 
 
@@ -352,6 +361,8 @@ class Sandbox(object):
         py_exit=0,
         python_exit=0,
         signed=True,
+        provenance_result="success",
+        sign_result="success",
     ):
         self.dir = tempfile.mkdtemp(prefix="release-step-")
         bin_dir = os.path.join(self.dir, "bin")
@@ -416,6 +427,8 @@ class Sandbox(object):
             "REAL_PYTHON": sys.executable,
             "DAYTHREAD_SIGNING_KEY": "",
             "SIGNED": "true" if signed else "false",
+            "PROVENANCE_RESULT": provenance_result,
+            "SIGN_RESULT": sign_result,
         }
 
     def run(self, step, **overrides):
@@ -1002,6 +1015,30 @@ class PublishTest(unittest.TestCase):
         self.assertNotIn("--notes-file", created)
         self.assertFalse(os.path.exists(os.path.join(sandbox.dir, "release-notes.md")))
 
+    def test_unsigned_build_with_attached_provenance_names_it(self):
+        sandbox, result = self.publish(signed=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open(os.path.join(sandbox.dir, "release-notes.md"), encoding="utf-8") as handle:
+            body = handle.read()
+        self.assertEqual(body.splitlines()[0], UNSIGNED_MARKER)
+        self.assertNotIn("not available for this release", body)
+        self.assertIn("no Ed25519 manifest signature", body)
+        self.assertIn("no attestation.json", body)
+        self.assertIn("daythread.intoto.jsonl", body)
+        self.assertIn("daythread.intoto.jsonl.sigstore.json", body)
+        self.assertIn("are attached", body)
+
+    def test_unsigned_build_when_provenance_or_sign_failed_says_it_is_missing(self):
+        sandbox, result = self.publish(
+            signed=False, provenance_result="failure", sign_result="failure"
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with open(os.path.join(sandbox.dir, "release-notes.md"), encoding="utf-8") as handle:
+            body = handle.read()
+        self.assertEqual(body.splitlines()[0], UNSIGNED_MARKER_MISSING_PROVENANCE)
+        self.assertIn("missing from this release", body)
+        self.assertNotIn("are attached", body)
+
     def test_an_unsigned_release_passes_the_marker_at_create_time(self):
         sandbox, result = self.publish(signed=False)
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -1027,13 +1064,17 @@ class PublishTest(unittest.TestCase):
         with open(os.path.join(sandbox.dir, "release-notes.md"), encoding="utf-8") as handle:
             self.assertEqual(handle.read().strip(), UNSIGNED_MARKER)
 
-    def test_the_marker_text_is_the_accepted_one(self):
+    def test_the_marker_text_names_the_repo_side_signing_gap_and_attached_provenance(self):
         self.assertEqual(
             UNSIGNED_MARKER,
-            "UNSIGNED \u2014 built without DAYTHREAD_SIGNING_KEY; cryptographic provenance "
-            "(attestation) is not available for this release.",
+            "UNSIGNED \u2014 built without DAYTHREAD_SIGNING_KEY; no Ed25519 manifest signature "
+            "and no attestation.json were produced. The generator provenance "
+            "daythread.intoto.jsonl and its cosign bundle daythread.intoto.jsonl.sigstore.json "
+            "are attached.",
         )
-        self.assertIn(UNSIGNED_MARKER, run_of(step_named(PUBLISH, PUBLISH_STEP)))
+        run = run_of(step_named(PUBLISH, PUBLISH_STEP))
+        self.assertIn(UNSIGNED_MARKER, run)
+        self.assertIn(UNSIGNED_MARKER_MISSING_PROVENANCE, run)
 
     def test_a_short_release_stays_a_draft(self):
         sandbox, result = self.publish(asset_count=1)
