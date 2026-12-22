@@ -1717,6 +1717,27 @@ class DpiaEgressUrlRedactionTest(unittest.TestCase):
                 compliance._dpia_setting_value("model.base_url", once), once
             )
 
+    def test_dpia_url_case_blank_values_and_malformed_inputs(self):
+        self.assertEqual(
+            compliance._dpia_setting_value(
+                "model.base_url",
+                "https://host/path?MODE=live&Version=2&Api-Version=2024-01",
+            ),
+            "https://host/path?MODE=live&Version=2&Api-Version=2024-01",
+        )
+        self.assertEqual(
+            compliance._dpia_setting_value(
+                "model.base_url",
+                "https://host/path?mode=&token=&x",
+            ),
+            "https://host/path?mode=&token=REDACTED&x=REDACTED",
+        )
+        for value in ("http://[::1", "http://[bad"):
+            self.assertEqual(
+                compliance._dpia_setting_value("model.base_url", value),
+                "[invalid URL]",
+            )
+
     def test_dpia_document_never_contains_url_secrets(self):
         self._settings(
             (
