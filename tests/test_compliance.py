@@ -7,6 +7,7 @@ import stat
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -18,6 +19,8 @@ from daythread import (
     mcp,
     memory,
     migrations,
+    obs,
+    privacy,
     taint,
     webhook,
 )
@@ -1031,3 +1034,209 @@ class DpiaTest(unittest.TestCase):
         with self.assertRaises(compliance.UnclassifiedSchemaError):
             compliance.write_dpia(self.conn, existing)
         self.assertEqual(existing.read_text(encoding="utf-8"), "keep")
+
+
+class DsarTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _audit_count(self):
+        return self.conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+
+    def _dsar(self, **overrides):
+        kwargs = dict(
+            subject_id="maya",
+            kind="export",
+            requested_at="2026-01-01T00:00:00+00:00",
+            sla_days=30,
+            now=datetime(2026, 1, 10, 0, 0, 0, tzinfo=timezone.utc),
+        )
+        kwargs.update(overrides)
+        return compliance.dsar(self.conn, **kwargs)
+
+    def test_pending_within_sla_then_overdue_after_due(self):
+        before = self._audit_count()
+        report = self._dsar(now=datetime(2026, 1, 31, 0, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(
+            set(report),
+            {"format", "generated_at", "subject_id", "kind", "requested_at",
+             "sla_days", "due_at", "completed", "completed_at",
+             "completion_audit_id", "status", "overdue", "overdue_seconds",
+             "elapsed_seconds"},
+        )
+        self.assertEqual(report["format"], "daythread.compliance.dsar.v1")
+        self.assertEqual(report["generated_at"], "2026-01-31T00:00:00+00:00")
+        self.assertEqual(
+            (report["subject_id"], report["kind"], report["requested_at"], report["due_at"]),
+            ("maya", "export", "2026-01-01T00:00:00+00:00", "2026-01-31T00:00:00+00:00"),
+        )
+        self.assertFalse(report["completed"])
+        self.assertIsNone(report["completed_at"])
+        self.assertIsNone(report["completion_audit_id"])
+        self.assertEqual((report["status"], report["overdue"]), ("pending", False))
+        self.assertEqual((report["overdue_seconds"], report["elapsed_seconds"]), (0, 2592000))
+        overdue = self._dsar(now=datetime(2026, 2, 1, 0, 0, 0, tzinfo=timezone.utc))
+        self.assertTrue(overdue["overdue"])
+        self.assertEqual((overdue["overdue_seconds"], overdue["elapsed_seconds"]), (86400, 2678400))
+        week = self._dsar(sla_days=7, now=datetime(2026, 1, 31, 0, 0, 0, tzinfo=timezone.utc))
+        self.assertEqual(week["due_at"], "2026-01-08T00:00:00+00:00")
+        self.assertEqual(self._audit_count(), before)
+
+    def test_completion_from_privacy_export_and_forget_audit(self):
+        now = datetime(2026, 1, 10, 0, 0, 0, tzinfo=timezone.utc)
+        pinned = "2026-01-10T00:00:00+00:00"
+        with mock.patch("daythread.obs.utc_now", return_value=pinned):
+            privacy.forget_subject(self.conn, "maya")
+        forget_rows = self.conn.execute(
+            "SELECT id, detail FROM audit WHERE action = 'privacy.forget'"
+        ).fetchall()
+        self.assertEqual(len(forget_rows), 1)
+        self.assertNotIn("secret", forget_rows[0]["detail"])
+        report = self._dsar(kind="delete", now=now)
+        self.assertTrue(report["completed"])
+        self.assertEqual(report["status"], "completed")
+        self.assertEqual(report["completed_at"], pinned)
+        self.assertEqual(report["completion_audit_id"], forget_rows[0]["id"])
+        self.assertFalse(report["overdue"])
+        self.assertEqual(report["overdue_seconds"], 0)
+        with mock.patch("daythread.obs.utc_now", return_value=pinned):
+            privacy.export_subject(self.conn, "maya")
+        export_rows = self.conn.execute(
+            "SELECT id, detail FROM audit WHERE action = 'privacy.export'"
+        ).fetchall()
+        self.assertEqual(len(export_rows), 1)
+        self.assertNotIn("secret", export_rows[0]["detail"])
+        report = self._dsar(now=now)
+        self.assertTrue(report["completed"])
+        self.assertEqual(report["completed_at"], pinned)
+        self.assertEqual(report["completion_audit_id"], export_rows[0]["id"])
+
+    def test_completion_window_and_target_filter(self):
+        t = "2026-01-05T00:00:00+00:00"
+        detail = {"facts": 1, "history": 0}
+        first = obs.audit(self.conn, "privacy.export", target="maya", detail=detail, ts=t)
+        second = obs.audit(self.conn, "privacy.export", target="maya", detail=detail, ts=t)
+        later = obs.audit(self.conn, "privacy.export", target="maya", detail=detail,
+                          ts="2026-01-07T00:00:00+00:00")
+        now = datetime(2026, 1, 10, 0, 0, 0, tzinfo=timezone.utc)
+        self.assertFalse(self._dsar(kind="delete", now=now)["completed"])
+        self.assertFalse(self._dsar(subject_id="hugo", now=now)["completed"])
+        self.assertFalse(self._dsar(requested_at="2026-01-08T00:00:00+00:00", now=now)["completed"])
+        self.assertFalse(self._dsar(now=datetime(2026, 1, 4, 0, 0, 0, tzinfo=timezone.utc))["completed"])
+        report = self._dsar(now=now)
+        self.assertTrue(report["completed"])
+        self.assertEqual(report["completed_at"], t)
+        self.assertEqual(report["completion_audit_id"], first)
+        self.assertNotEqual(report["completion_audit_id"], second)
+        self.assertNotEqual(report["completion_audit_id"], later)
+
+    def test_late_completion_is_overdue_with_seconds(self):
+        audit_id = obs.audit(
+            self.conn, "privacy.export", target="maya",
+            detail={"facts": 1, "history": 0}, ts="2026-02-02T00:00:00+00:00",
+        )
+        report = self._dsar(now=datetime(2026, 2, 3, 0, 0, 0, tzinfo=timezone.utc))
+        self.assertTrue(report["completed"])
+        self.assertEqual(report["completed_at"], "2026-02-02T00:00:00+00:00")
+        self.assertEqual(report["completion_audit_id"], audit_id)
+        self.assertTrue(report["overdue"])
+        self.assertEqual((report["overdue_seconds"], report["elapsed_seconds"]), (172800, 2764800))
+
+    def test_dsar_rejects_invalid_inputs(self):
+        req = "requested_at must be an ISO-8601 timestamp with a timezone"
+        sla = "sla_days must be an integer between 1 and 365"
+        before = self._audit_count()
+        cases = [
+            ({"subject_id": ""}, "subject_id is required"),
+            ({"subject_id": "   "}, "subject_id is required"),
+            ({"subject_id": None}, "subject_id is required"),
+            ({"kind": "erase"}, "kind must be export or delete"),
+            ({"requested_at": "2026-01-01"}, req),
+            ({"requested_at": "2026-01-01T00:00:00"}, req),
+            ({"requested_at": "not-a-time"}, req),
+            ({"now": datetime(2026, 1, 10, 0, 0, 0)}, "now must be an aware datetime"),
+            ({"now": "2026-01-10T00:00:00+00:00"}, "now must be an aware datetime"),
+            ({"requested_at": "2026-01-11T00:00:00+00:00"}, "requested_at must not be in the future"),
+            ({"sla_days": 0}, sla),
+            ({"sla_days": 366}, sla),
+            ({"sla_days": True}, sla),
+            ({"sla_days": "30"}, sla),
+            ({"sla_days": 1.5}, sla),
+        ]
+        for overrides, message in cases:
+            with self.subTest(overrides=overrides):
+                with self.assertRaises(ValidationError) as caught:
+                    self._dsar(**overrides)
+                self.assertEqual(str(caught.exception), message)
+        self.assertEqual(self._audit_count(), before)
+
+    def test_dsar_report_contains_no_fact_content(self):
+        fact = memory.add_fact(self.conn, "person", "maya", "note", "SECRET_FACT_VALUE_9f3a")
+        memory.edit_fact(self.conn, fact["id"], value="SECRET_HISTORY_7b1c")
+        before_audit = self._audit_count()
+        before_facts = self.conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0]
+        for kind in ("export", "delete"):
+            report = self._dsar(kind=kind)
+            rendered = json.dumps(report, sort_keys=True)
+            self.assertNotIn("SECRET_FACT_VALUE_9f3a", rendered)
+            self.assertNotIn("SECRET_HISTORY_7b1c", rendered)
+            self.assertNotIn(fact["id"], rendered)
+            self.assertNotIn("exported_at", rendered)
+            self.assertNotIn("facts", report)
+            self.assertNotIn("history", report)
+        self.assertEqual(self._audit_count(), before_audit)
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM facts").fetchone()[0], before_facts
+        )
+
+    def test_cli_dsar_json_human_and_exit_codes(self):
+        home = str(self.home)
+        old_request = "2026-01-01T00:00:00+00:00"
+        base = ["--home", home, "compliance", "dsar", "--subject", "maya",
+                "--kind", "export", "--requested-at", old_request]
+        code, stdout, stderr = run_cli(base + ["--sla-days", "30"])
+        self.assertEqual(code, 1, stderr)
+        for expected in ("dsar export maya:", "status=pending", "overdue=true",
+                         "due_at=2026-01-31T00:00:00+00:00", "completed_at=-"):
+            self.assertIn(expected, stdout)
+        fresh = datetime.now(timezone.utc).replace(microsecond=0) - timedelta(hours=1)
+        fresh_args = base[:base.index(old_request)] + [fresh.isoformat()]
+        code, stdout, stderr = run_cli(fresh_args)
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("overdue=false", stdout)
+        self.assertIn("status=pending", stdout)
+        code, stdout, stderr = run_cli(base[:2] + ["--json"] + base[2:] + ["--sla-days", "30"])
+        self.assertEqual(code, 1, stderr)
+        payload = json.loads(stdout)
+        self.assertEqual(payload["format"], compliance.DSAR_FORMAT)
+        self.assertEqual(payload["status"], "pending")
+        self.assertTrue(payload["overdue"])
+        self.assertEqual(payload["due_at"], "2026-01-31T00:00:00+00:00")
+        erase_args = list(base)
+        erase_args[erase_args.index("export")] = "erase"
+        with self.assertRaises(SystemExit) as caught:
+            run_cli(erase_args)
+        self.assertEqual(caught.exception.code, 2)
+        bad_args = base[:base.index(old_request)] + ["2026-01-01"]
+        code, _, stderr = run_cli(bad_args)
+        self.assertNotEqual(code, 0)
+        self.assertIn("requested_at must be an ISO-8601 timestamp with a timezone", stderr)
+        out = self.home / "inventory.json"
+        code, stdout, stderr = run_cli(
+            ["--home", home, "compliance", "inventory", "--out", str(out)]
+        )
+        self.assertEqual(code, 0, stderr)
+        self.assertIn("compliance inventory written to {}".format(out), stdout)
+        inventory = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(set(inventory), {"generated_at", "schema_version", "columns"})
+        docs = (Path(__file__).resolve().parent.parent / "docs" / "COMPLIANCE.md").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("### DSAR SLA report", docs)
