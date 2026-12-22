@@ -31,7 +31,7 @@ T3 checklist), `docs/DESIGN.md` (architecture), `docs/security/attack-trees/`.
 | B1 | Host/OS ↔ process | `$DAYTHREAD_HOME` (`0700`), `api_token` (`0600`), DB files; `server.py` startup mode check | Fail-closed chmod at startup; files owned by the invoking user |
 | B2 | Process ↔ shell/tool | `sandbox.py` (bwrap, docker `--user`/`no-new-privileges`, `sandbox-exec`), `tool_runner.py` | Allowlist, timeout, path restriction; missing backend must refuse |
 | B3 | Model output ↔ side effects | `planner.propose_plan` → `runtime.propose_plan` → `policy.evaluate` → approval → `execute` | Taint demotion to `ask`; approval object required; default `ask` |
-| B4 | External content ↔ instructions | `connectors.py`, `webhook.py` (HMAC `compare_digest`), `mcp_server.py` (`--allow-write`), `dlp.py`, `net.py`/`outbound.py` | Taint into `policy.Request.context`; DLP; egress allowlist |
+| B4 | External content ↔ instructions | `connectors.py`, `webhook.py` (HMAC `compare_digest`), `mcp_server.py` (`--allow-write`), `dlp.py`, `net.py`, `outbound.py` (extracts MCP argument recipients: `to`/`cc`/`bcc`/`recipient`) | Taint into `policy.Request.context`; DLP; egress allowlist |
 | B5 | Device ↔ relay/cloud | `sync.py` (AES-GCM), `relay.py` (`0600` spool), `oauth.py` (PKCE, loopback) | Authenticated bundles; no device secrets synced |
 | B6 | Webview/UI ↔ local API | `server.py` (`127.0.0.1`, bearer + `compare_digest`, rate limit), `ui.py` (nonce CSP, CSRF) | Authenticated API; CSRF double-submit; CSP/frame/nosniff/no-referrer |
 | B7 | Repo ↔ CI/runner | `.github/workflows/*` (`run:`, `uses:`, artifacts), PR code in `test` | `permissions:` declared; PR tokens read-only; SHA pinning gap R1 |
