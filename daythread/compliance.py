@@ -10,6 +10,7 @@ import stat
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import parse_qsl, urlencode, urlsplit
 
 from . import __version__, connector_trust, crypto, maintenance, migrations, obs, policy, taint
 from .db import canonical, utc_now
@@ -44,6 +45,10 @@ _DPIA_EGRESS_SETTINGS = (
     "net.allow_private",
     "net.allow_http",
 )
+
+# URL-valued settings can carry credentials in userinfo or query parameters.
+_DPIA_URL_SETTINGS = ("model.base_url", "audit.sink.endpoint", "otel.endpoint")
+_DPIA_URL_QUERY_ALLOWLIST = ("mode", "version", "api-version")
 
 BUNDLE_FORMAT = "daythread.compliance.bundle.v1"
 BUNDLE_EVIDENCE = "evidence.json"
@@ -956,6 +961,31 @@ def _dpia_taint_sources(conn: sqlite3.Connection) -> Dict[str, Any]:
     }
 
 
+def _dpia_setting_value(key: str, value: str) -> str:
+    if key not in _DPIA_URL_SETTINGS:
+        return value
+    try:
+        parts = urlsplit(value)
+        if not parts.scheme or not parts.hostname:
+            return "[invalid URL]"
+        pairs: List[Tuple[str, str]] = []
+        for name, item in parse_qsl(
+            parts.query.replace(";", "&"), keep_blank_values=True
+        ):
+            if name.lower() in _DPIA_URL_QUERY_ALLOWLIST:
+                pairs.append((name, item))
+            else:
+                pairs.append((name, "REDACTED"))
+        query = urlencode(pairs)
+        netloc = parts.netloc.rsplit("@", 1)[-1]
+        redacted = "{}://{}{}".format(parts.scheme, netloc, parts.path)
+        if query:
+            redacted += "?" + query
+        return redacted
+    except Exception:
+        return "[invalid URL]"
+
+
 def _dpia_egress_points(conn: sqlite3.Connection) -> Dict[str, Any]:
     settings: Dict[str, str] = {}
     for row in conn.execute("SELECT key, value FROM settings ORDER BY key").fetchall():
@@ -964,7 +994,7 @@ def _dpia_egress_points(conn: sqlite3.Connection) -> Dict[str, Any]:
         if any(marker in lowered for marker in SENSITIVE):
             continue
         if key in _DPIA_EGRESS_SETTINGS:
-            settings[key] = row["value"]
+            settings[key] = _dpia_setting_value(key, row["value"])
     connectors = [
         {"id": row["id"], "status": row["status"]}
         for row in conn.execute("SELECT id, status FROM connectors ORDER BY id").fetchall()
