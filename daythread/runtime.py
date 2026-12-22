@@ -18,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -34,6 +35,7 @@ from . import (
     dlp,
     events,
     guardrails,
+    net,
     obs,
     otel,
     outbound,
@@ -1159,6 +1161,68 @@ def _control_denial(
         return "controls unreadable: {}".format(exc)
 
 
+def _policy_payload(step: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """The payload policy may read, or None when it is unreadable (never widening)."""
+    args = step.get("args")
+    if not isinstance(args, dict):
+        return None
+    if step.get("tool") not in ("connector.call", "mcp.call"):
+        return args
+    nested = args.get("arguments")
+    if not nested:
+        return {}
+    if isinstance(nested, dict):
+        return nested
+    if not isinstance(nested, str):
+        return None
+    try:
+        parsed = json.loads(nested)
+    except Exception:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _policy_context(step: Dict[str, Any]) -> Dict[str, str]:
+    """Six step-declared dimensions; absent/malformed values are omitted, never ""."""
+    try:
+        payload = _policy_payload(step)
+        if payload is None:
+            return {}
+        context: Dict[str, str] = {}
+        for key in ("source", "time_window", "budget_state"):
+            value = payload.get(key)
+            if isinstance(value, str) and value.strip():
+                context[key] = value.strip()
+        recipient = payload.get("to")
+        if isinstance(recipient, str):
+            _, at, domain = recipient.strip().rpartition("@")
+            if at and domain:
+                try:
+                    host = net._normalize_host(domain)
+                except Exception:
+                    host = ""
+                if host:
+                    context["recipient_domain"] = host
+        url = outbound._url_from(payload)
+        if url is not None:
+            try:
+                parts = urllib.parse.urlsplit(url.strip())
+                if (parts.scheme or "").lower() in ("http", "https") and parts.hostname:
+                    host = net._normalize_host(parts.hostname)
+                    if host:
+                        context["url_host"] = host
+            except Exception:
+                pass
+        repo = payload.get("repo")
+        if isinstance(repo, str):
+            repo = repo.strip()
+            if repo.count("/") == 1 and all(repo.split("/")):
+                context["repo"] = repo
+        return context
+    except Exception:
+        return {}
+
+
 def policy_request(step: Dict[str, Any], taint: str) -> policy.Request:
     """Build the authorization request for one planned step.
 
@@ -1181,7 +1245,7 @@ def policy_request(step: Dict[str, Any], taint: str) -> policy.Request:
         tool=step["tool"],
         risk=spec.risk,
         resource=target.get("value") if isinstance(target, dict) else None,
-        context={"taint": taint},
+        context={"taint": taint, **_policy_context(step)},
     )
 
 

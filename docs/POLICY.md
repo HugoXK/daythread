@@ -92,6 +92,19 @@ neither consent nor approval can lift it, and approval re-runs the gate before e
 `ask` is not widened by a standing consent either: consent narrows only a policy `ask` that no
 outbound or DLP gate produced.
 
+The policy request also carries six step-declared context dimensions: `source`, `recipient_domain`,
+`url_host`, `repo`, `time_window` and `budget_state`. `connector.call` and `mcp.call` read only from
+their nested `arguments` (a dict, or a JSON string decoding to one; a falsey value is the empty
+payload, and malformed JSON or a non-object yields no dimensions); every other tool, including
+`message.send`, reads the top-level args. `recipient_domain` is the normalized domain of `to` and
+never includes the local part; `url_host` is the normalized host of the first URL-like value
+(`url`, `uri`, `target`, `endpoint`, `href`) when its scheme is http or https; `repo` must have the
+`owner/name` shape; the direct string dimensions are trimmed. Missing, non-string, empty, malformed
+or invalid-IDNA values are omitted rather than stored as `""`, because a wildcard pattern matches an
+empty string: an omitted dimension therefore never matches `"*"`. These are step-declared match
+inputs, not authenticated provenance: S7 owns principal provenance, and a value that fails its shape
+check is not coerced.
+
 `runtime._dlp_gate()` scans a step's payload before the step is decided, and stores findings as
 kind, severity, span, detector and SHA-256 only, never as match text. Two exits skip that scan: a
 step whose policy rules fail to load is denied before the gate is reached, and an invalid
