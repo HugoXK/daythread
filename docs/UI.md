@@ -104,6 +104,7 @@ Rules: one focus only. If the agent has nothing to suggest, show a calm empty st
 1. Page head + read-only framing.
 2. Health summary, Scheduler, Webhook expiry, Circuit breakers, Connector sync.
 3. Read-only **Sync status** panel (`data-sync-status-panel`): local device id, one row per `SYNCABLE_TABLES` table (version, push cursor, pending), peer devices from `sync_devices`, and counts for applied ops, open conflicts (link to `/ui/conflicts`) and erased rows. It renders ids, versions, cursors, counts and timestamps only — no payload values and no write action.
+4. Read-only **Policy** panel (`data-policy-panel`, after Sync status): active version (`data-policy-version`), rule count (`data-policy-rule-count`), recomputed digest (`data-policy-digest`), and one row per rule (`data-policy-rule`, `data-policy-decision`, `data-policy-enabled`) with id, decision/enabled badges, priority, sorted match pairs and reason. A legacy install shows `No active policy document — legacy risk settings apply.`; an unreadable or tampered document shows `Policy state is unreadable.` and leaves the rest of the page rendering. No write action or form; every rendered value is escaped.
 
 ## 5. Connector surface
 
@@ -134,6 +135,8 @@ Brand marks: 32×32 viewBox, local SVG, no `<img>`, `aria-hidden="true"`, `focus
 | Sync pending | `pending` convergence with the summed pending rows (`{n} pending`). |
 | Sync not registered | `not-registered` when `settings.device.id` is absent; reads the sync tables without creating the setting and shows `not registered yet`. |
 | Sync unreadable | Keep the rest of `/ui/system`; the Sync status panel shows `Sync state is unreadable.` |
+| Policy legacy | `No active policy document — legacy risk settings apply.` in the Policy panel; no version, digest or rule rows. |
+| Policy unreadable | Keep the rest of `/ui/system`; the Policy panel shows `Policy state is unreadable.` |
 
 ## 7. Accessibility
 

@@ -31,6 +31,7 @@ from . import (
     ledger,
     memory,
     planner,
+    policy_store,
     proactivity,
     runtime,
     scheduler,
@@ -4645,6 +4646,78 @@ def _sync_status_section(conn) -> str:
     )
 
 
+def _policy_section(conn) -> str:
+    """Read-only Policy panel on /ui/system (S9, #771)."""
+
+    def state(message: str, marker: str) -> str:
+        return (
+            '<section class="panel" data-policy-panel aria-labelledby="policy-h">'
+            '<div class="panel-head"><h2 id="policy-h">Policy</h2></div>'
+            '<p class="muted" {marker}>{message}</p></section>'
+        ).format(marker=marker, message=message)
+
+    try:
+        version = policy_store.active_version(conn)
+        if version is None:
+            return state(
+                "No active policy document — legacy risk settings apply.",
+                "data-policy-empty",
+            )
+        digest, rules = policy_store.load_version(conn, version)
+    except Exception:
+        return state("Policy state is unreadable.", "data-policy-unreadable")
+
+    rows = []
+    for rule in rules:
+        enabled = "true" if rule.enabled else "false"
+        matches = " ".join(
+            '<span class="muted">{key}={value}</span>'.format(
+                key=esc(key), value=esc(rule.match[key])
+            )
+            for key in sorted(rule.match)
+        )
+        rows.append(
+            (
+                '<li class="card health-row" data-policy-rule="{id}" '
+                'data-policy-decision="{decision}" data-policy-enabled="{enabled}">'
+                '<div class="panel-head"><h3><code>{id}</code></h3>'
+                '<span class="badge {decision_tone}">{decision}</span>'
+                '<span class="badge {enabled_tone}">{enabled_label}</span></div>'
+                '<div class="run-sub"><span class="muted">priority {priority}</span>'
+                "{matches}</div>{reason}</li>"
+            ).format(
+                id=esc(rule.id),
+                decision=esc(rule.decision),
+                enabled=enabled,
+                decision_tone={"allow": "ok", "ask": "warn", "deny": "bad"}.get(
+                    rule.decision, "tag"
+                ),
+                enabled_tone="ok" if rule.enabled else "tag",
+                enabled_label="enabled" if rule.enabled else "disabled",
+                priority=esc(rule.priority),
+                matches=matches,
+                reason='<p class="muted">{}</p>'.format(esc(rule.reason)) if rule.reason else "",
+            )
+        )
+    note = "version {} · {} rule{}".format(
+        esc(version), len(rules), "" if len(rules) == 1 else "s"
+    )
+    return (
+        '<section class="panel" data-policy-panel data-policy-version="{version}" '
+        'data-policy-rule-count="{count}" aria-labelledby="policy-h">'
+        '<div class="panel-head"><h2 id="policy-h">Policy</h2>'
+        '<span class="muted">{note}</span></div>'
+        '<p class="muted">digest <code data-policy-digest="{digest}">{digest}</code></p>'
+        '<ul class="plain">{rows}</ul></section>'
+    ).format(
+        version=esc(version),
+        count=len(rules),
+        note=note,
+        digest=esc(digest),
+        rows="".join(rows) or '<li class="health-empty">No policy rules.</li>',
+    )
+
+
 def system_page(
     conn,
     page_nonce: str,
@@ -4934,6 +5007,7 @@ def system_page(
         breaker_section,
         connector_section,
         sync_section,
+        _policy_section(conn),
         '<p class="muted">Advisory only; use <code>dt scheduler tick</code>, '
         "<code>dt webhook renew</code> or <code>dt breaker reset</code>.</p>",
     ]
