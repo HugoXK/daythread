@@ -145,6 +145,45 @@ The scheduler maintenance job also prunes according to
 `maintenance.retention_days` and `maintenance.keep_runs`. Pending runs are never
 pruned. Facts are user data and are not pruned automatically.
 
+### Retention proof
+
+```bash
+dt --home ~/.daythread compliance retention --older-than 90 --keep-runs 200
+dt --home ~/.daythread compliance retention --verify ~/.daythread/compliance-retention-proof.json
+```
+
+The first form runs exactly the same local prune as `dt maintenance prune`,
+then writes `compliance-retention-proof.json` in the home (or `--out FILE`) and
+anchors the run in the audit chain. The second form verifies one proof without
+pruning, auditing or writing; add global `--json` before the subcommand to get
+machine output. `--verify` cannot be combined with `--older-than`,
+`--keep-runs` or `--out`.
+
+The proof has exactly eight fields: `format`
+(`daythread.compliance.retention.v1`), `generated_at`, `older_than_days`,
+`keep_recent_runs`, `removed`, `removed_total`, `audit_id` and `digest`.
+`removed` is the sorted per-table counts of rows removed by that prune, with
+only positive counts, and `removed_total` is their sum; both mirror the
+`maintenance.prune` result. The run appends one `compliance.retention` audit
+row whose `detail` carries `older_than_days`, `keep_recent_runs`, `removed` and
+`removed_total`; `audit_id` names that row. `digest` is the SHA-256 of the
+canonical JSON of the other seven fields. The file is written `0600`; a later
+retention run replaces it with that run's proof, so it is not an append log.
+
+Verification recomputes the digest, looks up `audit_id` and checks its action
+and detail against the proof, then verifies the local audit hash chain. Failures
+are fail-closed with `retention proof cannot be read: <path>`, `retention proof
+is malformed`, `retention proof format mismatch`, `retention proof digest
+mismatch`, `retention proof audit record missing`, `retention proof audit
+record mismatch` or a message starting `retention proof audit chain invalid`.
+
+Limits: the proof attests only to the local prune described by its audit row.
+It is tamper-evident, not a signature: there is no key and no external
+timestamp authority. It does not prove deletion of backups, sync/relay copies,
+provider-side data or another device. A party who can rewrite the whole audit
+chain consistently is outside the threat model. `digest` covers the proof file
+only.
+
 ## 6. Encryption and keys
 
 - Secrets: AES-256-GCM with a per-device `master.key` (0600).

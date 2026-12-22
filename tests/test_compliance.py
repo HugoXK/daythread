@@ -16,6 +16,7 @@ from daythread import (
     compliance,
     connectors,
     crypto,
+    maintenance,
     mcp,
     memory,
     migrations,
@@ -24,7 +25,7 @@ from daythread import (
     taint,
     webhook,
 )
-from daythread.db import connect, init_db, set_setting
+from daythread.db import canonical, connect, init_db, set_setting
 from daythread.errors import NotFoundError, PolicyDeniedError, ValidationError
 
 
@@ -1240,3 +1241,351 @@ class DsarTest(unittest.TestCase):
             encoding="utf-8"
         )
         self.assertIn("### DSAR SLA report", docs)
+
+
+class RetentionProofTest(unittest.TestCase):
+    NOW = datetime(2026, 12, 22, tzinfo=timezone.utc)
+    OLD = "2000-01-01T00:00:00+00:00"
+    RECENT = "2026-12-01T00:00:00+00:00"
+    KEYS = {
+        "format", "generated_at", "older_than_days", "keep_recent_runs",
+        "removed", "removed_total", "audit_id", "digest",
+    }
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _seed(self):
+        runs, steps = [], []
+        for index in range(11):
+            ts = "2000-01-01T00:00:{:02d}+00:00".format(index)
+            runs.append(("run-{:02d}".format(index), "x", "note.write", "{}",
+                         "completed", "write", "allow", ts, ts))
+            steps.append(("step-{:02d}".format(index), "run-{:02d}".format(index),
+                          0, "executed", "{}", "", "h", ts))
+        self.conn.executemany(
+            "INSERT INTO runs(id, intent, tool, args, state, risk, decision, "
+            "created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?)", runs,
+        )
+        self.conn.executemany(
+            "INSERT INTO run_steps(id, run_id, seq, kind, payload, prev_hash, "
+            "hash, created_at) VALUES(?,?,?,?,?,?,?,?)", steps,
+        )
+        self.conn.executemany(
+            "INSERT INTO events(id, ts, source, type, payload, hash) "
+            "VALUES(?,?,?,?,?,?)",
+            [("evt-old", self.OLD, "x", "y", "{}", "h"),
+             ("evt-new", self.RECENT, "x", "y", "{}", "h")],
+        )
+        self.conn.executemany(
+            "INSERT INTO messages(id, external_id, sender, subject, snippet, "
+            "body, ts) VALUES(?,?,?,?,?,?,?)",
+            [("msg-old", "e", "a", "s", "sn", "b", self.OLD),
+             ("msg-new", "e2", "a", "s", "sn", "b", self.RECENT)],
+        )
+        self.conn.commit()
+
+    def _run(self):
+        return compliance.run_retention(
+            self.conn, self.home, older_than_days=30,
+            keep_recent_runs=10, now=self.NOW,
+        )
+
+    def _path(self):
+        return self.home / compliance.RETENTION_PROOF_FILE
+
+    def _write(self, path, data):
+        path.write_text(
+            json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+
+    def _digest(self, proof):
+        payload = {key: value for key, value in proof.items() if key != "digest"}
+        return hashlib.sha256(canonical(payload).encode("utf-8")).hexdigest()
+
+    def _err(self, path):
+        with self.assertRaises(ValidationError) as caught:
+            compliance.verify_retention_proof(self.conn, path)
+        return str(caught.exception)
+
+    def _cli(self, *argv):
+        return run_cli(["--home", str(self.home)] + list(argv))
+
+    def _clone_removed(self):
+        clone = connect(self.home / "clone.sqlite")
+        try:
+            self.conn.backup(clone)
+            raw = maintenance.prune(
+                clone, older_than_days=30, keep_recent_runs=10, now=self.NOW
+            )
+            return {
+                table: int(count)
+                for table, count in sorted(raw.items()) if int(count) > 0
+            }
+        finally:
+            clone.close()
+
+    def test_retention_prunes_and_writes_proof_0600(self):
+        self._seed()
+        expected = self._clone_removed()
+        before = self.conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+        proof = self._run()
+        path = self._path()
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(json.loads(path.read_text(encoding="utf-8")), proof)
+        self.assertEqual(set(proof), self.KEYS)
+        self.assertEqual(proof["format"], compliance.RETAIN_FORMAT)
+        self.assertEqual(proof["removed"], expected)
+        self.assertEqual(proof["removed"]["runs"], 1)
+        self.assertEqual(proof["removed"]["run_steps"], 1)
+        self.assertEqual(proof["removed_total"], sum(proof["removed"].values()))
+        self.assertEqual(proof["digest"], self._digest(proof))
+        row = self.conn.execute(
+            "SELECT action, detail FROM audit WHERE id = ?", (proof["audit_id"],)
+        ).fetchone()
+        self.assertEqual(row["action"], "compliance.retention")
+        self.assertEqual(
+            json.loads(row["detail"]),
+            {"older_than_days": 30, "keep_recent_runs": 10,
+             "removed": proof["removed"], "removed_total": proof["removed_total"]},
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0], before + 1
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM events WHERE id='evt-new'").fetchone()[0], 1
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM messages WHERE id='msg-new'").fetchone()[0], 1
+        )
+        self.assertTrue(obs.verify_audit(self.conn)["ok"])
+
+    def test_verify_reads_proof_and_leaves_store_unchanged(self):
+        self._seed()
+        proof = self._run()
+        path = self._path()
+        before_bytes = path.read_bytes()
+        before_audit = [
+            tuple(row) for row in self.conn.execute("SELECT id, hash FROM audit ORDER BY rowid")
+        ]
+        before_events = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        expected = {
+            "ok": True, "format": compliance.RETAIN_FORMAT,
+            "removed_total": proof["removed_total"], "audit_id": proof["audit_id"],
+            "older_than_days": 30, "keep_recent_runs": 10,
+        }
+        self.assertEqual(compliance.verify_retention_proof(self.conn, path), expected)
+        self.assertEqual(compliance.verify_retention_proof(self.conn, path), expected)
+        self.assertEqual(path.read_bytes(), before_bytes)
+        self.assertEqual(
+            [tuple(row) for row in self.conn.execute("SELECT id, hash FROM audit ORDER BY rowid")],
+            before_audit,
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], before_events
+        )
+        self.assertTrue(obs.verify_audit(self.conn)["ok"])
+
+    def test_tampered_proof_digest_fails(self):
+        self._seed()
+        self._run()
+        path = self._path()
+        original = path.read_bytes()
+        data = json.loads(original)
+        data["removed_total"] += 1
+        self._write(path, data)
+        self.assertEqual(self._err(path), "retention proof digest mismatch")
+        path.write_bytes(original[:-8])
+        self.assertEqual(self._err(path), "retention proof is malformed")
+        path.write_bytes(original)
+        data = json.loads(original)
+        data["format"] = "daythread.compliance.retention.other"
+        self._write(path, data)
+        self.assertEqual(self._err(path), "retention proof format mismatch")
+        path.write_bytes(original)
+        path.unlink()
+        self.assertTrue(self._err(path).startswith("retention proof cannot be read"))
+
+    def test_missing_or_tampered_audit_record_fails(self):
+        self._seed()
+        proof = self._run()
+        path = self._path()
+        row = self.conn.execute(
+            "SELECT action, detail FROM audit WHERE id = ?", (proof["audit_id"],)
+        ).fetchone()
+        changed = json.loads(row["detail"])
+        changed["removed_total"] += 1
+        self.conn.execute(
+            "UPDATE audit SET detail = ? WHERE id = ?",
+            (json.dumps(changed), proof["audit_id"]),
+        )
+        self.conn.commit()
+        self.assertEqual(self._err(path), "retention proof audit record mismatch")
+        self.conn.execute(
+            "UPDATE audit SET detail = ?, action = 'other.action' WHERE id = ?",
+            (row["detail"], proof["audit_id"]),
+        )
+        self.conn.commit()
+        self.assertEqual(self._err(path), "retention proof audit record mismatch")
+        self.conn.execute(
+            "UPDATE audit SET action = ? WHERE id = ?", (row["action"], proof["audit_id"])
+        )
+        self.conn.commit()
+        self.conn.execute("DELETE FROM audit WHERE id = ?", (proof["audit_id"],))
+        self.conn.commit()
+        self.assertEqual(self._err(path), "retention proof audit record missing")
+
+    def test_tampered_audit_chain_fails(self):
+        self._seed()
+        self._run()
+        path = self._path()
+        row = self.conn.execute(
+            "SELECT rowid, hash FROM audit ORDER BY rowid LIMIT 1"
+        ).fetchone()
+        self.conn.execute(
+            "UPDATE audit SET hash = 'tampered' WHERE rowid = ?", (row["rowid"],)
+        )
+        self.conn.commit()
+        self.assertTrue(self._err(path).startswith("retention proof audit chain invalid"))
+        self.assertFalse(obs.verify_audit(self.conn)["ok"])
+        self.conn.execute(
+            "UPDATE audit SET hash = ? WHERE rowid = ?", (row["hash"], row["rowid"])
+        )
+        self.conn.commit()
+        self.assertTrue(compliance.verify_retention_proof(self.conn, path)["ok"])
+        self.assertTrue(obs.verify_audit(self.conn)["ok"])
+
+    def test_recomputed_digest_with_wrong_counts_fails_audit_mismatch(self):
+        self._seed()
+        self._run()
+        path = self._path()
+        changed = json.loads(path.read_text(encoding="utf-8"))
+        table = sorted(changed["removed"])[0]
+        changed["removed"][table] += 1
+        changed["removed_total"] = sum(changed["removed"].values())
+        changed["digest"] = self._digest(changed)
+        self._write(path, changed)
+        self.assertEqual(self._err(path), "retention proof audit record mismatch")
+
+    def test_cli_retention_run_and_verify_contract(self):
+        self._seed()
+        code, out, err = self._cli(
+            "compliance", "retention", "--older-than", "30", "--keep-runs", "10"
+        )
+        self.assertEqual(code, 0, err)
+        path = self._path()
+        proof = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            out,
+            "retention proof written to {} (removed {} rows, audit {})\n".format(
+                path, proof["removed_total"], proof["audit_id"]
+            ),
+        )
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        before_bytes = path.read_bytes()
+        before_audit = [
+            tuple(row) for row in self.conn.execute("SELECT id, hash FROM audit ORDER BY rowid")
+        ]
+        before_events = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        self.conn.commit()
+        code, out, err = self._cli(
+            "--json", "compliance", "retention", "--verify", str(path)
+        )
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(set(result), {
+            "ok", "format", "removed_total", "audit_id", "older_than_days",
+            "keep_recent_runs",
+        })
+        self.assertEqual(
+            (result["ok"], result["removed_total"], result["audit_id"], result["format"]),
+            (True, proof["removed_total"], proof["audit_id"], compliance.RETAIN_FORMAT),
+        )
+        self.assertEqual(path.read_bytes(), before_bytes)
+        self.assertEqual(
+            [tuple(row) for row in self.conn.execute("SELECT id, hash FROM audit ORDER BY rowid")],
+            before_audit,
+        )
+        self.assertEqual(
+            self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], before_events
+        )
+        code, out, err = self._cli(
+            "compliance", "retention", "--verify", str(path)
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(
+            out,
+            "retention proof OK: removed {} rows, audit {}\n".format(
+                proof["removed_total"], proof["audit_id"]
+            ),
+        )
+        tampered = json.loads(before_bytes)
+        tampered["removed_total"] += 1
+        self._write(path, tampered)
+        code, out, err = self._cli(
+            "compliance", "retention", "--verify", str(path)
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("error: retention proof digest mismatch", err)
+        path.write_bytes(before_bytes)
+        other = self.home / "other-proof.json"
+        code, out, err = self._cli(
+            "compliance", "retention", "--verify", str(path), "--out", str(other)
+        )
+        self.assertNotEqual(code, 0)
+        self.assertIn("error: --verify cannot be combined with prune options", err)
+        self.assertFalse(other.exists())
+        self.assertEqual(path.read_bytes(), before_bytes)
+        path.unlink()
+        self.conn.commit()
+        custom = self.home / "custom-proof.json"
+        code, out, err = self._cli(
+            "compliance", "retention", "--older-than", "30", "--keep-runs", "10",
+            "--out", str(custom),
+        )
+        self.assertEqual(code, 0, err)
+        self.assertTrue(custom.exists())
+        self.assertEqual(custom.stat().st_mode & 0o777, 0o600)
+        self.assertFalse(path.exists())
+
+    def test_invalid_prune_arguments_refused(self):
+        self._seed()
+        path = self._path()
+        before_audit = self.conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0]
+        cases = (
+            ({"older_than_days": -1}, "older_than_days must be a non-negative integer"),
+            ({"older_than_days": True}, "older_than_days must be a non-negative integer"),
+            ({"keep_recent_runs": -1}, "keep_recent_runs must be a non-negative integer"),
+            ({"keep_recent_runs": True}, "keep_recent_runs must be a non-negative integer"),
+            ({"keep_recent_runs": "10"}, "keep_recent_runs must be a non-negative integer"),
+        )
+        for kwargs, message in cases:
+            with self.assertRaises(ValidationError) as caught:
+                compliance.run_retention(
+                    self.conn, self.home,
+                    older_than_days=kwargs.get("older_than_days", 30),
+                    keep_recent_runs=kwargs.get("keep_recent_runs", 10),
+                    now=self.NOW,
+                )
+            self.assertEqual(str(caught.exception), message)
+            self.assertFalse(path.exists())
+            self.assertEqual(
+                self.conn.execute("SELECT COUNT(*) FROM audit").fetchone()[0],
+                before_audit,
+            )
+            self.assertEqual(
+                self.conn.execute("SELECT COUNT(*) FROM events WHERE id='evt-old'").fetchone()[0],
+                1,
+            )
+        code, out, err = self._cli("compliance", "retention", "--older-than", "-1")
+        self.assertNotEqual(code, 0)
+        self.assertIn("error: older_than_days must be a non-negative integer", err)
+        self.assertFalse(path.exists())
