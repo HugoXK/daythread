@@ -134,7 +134,6 @@ def _schemas() -> List[Dict[str, Any]]:
                 "properties": {
                     "steps": {"type": "array", "items": {"type": "object"}},
                     "intent": {"type": "string"},
-                    "taint": {"type": "string", "enum": ["trusted", "untrusted"]},
                 },
                 "required": ["steps"],
             },
@@ -403,7 +402,7 @@ def _call(conn, home: Path, name: str, arguments: Dict[str, Any]) -> Any:
             steps or [],
             intent=arguments.get("intent"),
             force_approval=True,
-            taint=str(arguments.get("taint", "untrusted")),
+            taint="untrusted",
         )
         return {
             "id": run["id"],
@@ -425,6 +424,7 @@ def _remember(conn, arguments: Dict[str, Any]) -> Any:
             arguments.get("value"),
             confidence=float(arguments.get("confidence", 0.8)),
             source="mcp",
+            taint="untrusted",
         )
         return {"created": [fact], "existing": []}
     text = str(arguments.get("text", "")).strip()
@@ -433,5 +433,22 @@ def _remember(conn, arguments: Dict[str, Any]) -> Any:
     candidates = memory.extract_facts(text)
     if not candidates:
         raise ValidationError("nothing structured found in text")
-    facts = memory.apply_extracted(conn, candidates, created_by="mcp")
+    # ``memory.apply_extracted`` is shared with non-MCP callers and keeps its
+    # trusted default; the MCP inbound boundary records each candidate itself.
+    facts = []
+    for candidate in candidates:
+        facts.append(
+            memory.add_fact(
+                conn,
+                candidate["subject_type"],
+                candidate["subject_id"],
+                candidate["predicate"],
+                candidate["value"],
+                confidence=float(candidate.get("confidence", 0.6)),
+                source="extractor",
+                created_by="mcp",
+                metadata={"span": candidate.get("span", "")},
+                taint="untrusted",
+            )
+        )
     return {"created": facts, "existing": []}
