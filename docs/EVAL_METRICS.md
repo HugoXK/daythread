@@ -166,3 +166,61 @@ the file. A labels/input error (`labels error:`, exit `2`) writes no document. A
 unwritable or invalid `--metrics-out` path prints `metrics error: <message>` on
 stderr, exits `2` without a traceback, and takes precedence over an eval gate
 failure.
+
+## Proactivity writer
+
+`scripts/evaluate_proactivity_quality.py` can export the flat document with
+`--metrics-out PATH`. It is opt-in: without the flag, the command's stdout,
+files, and exit code are unchanged, and the flag never changes the eval exit
+code except when the export itself fails.
+
+```sh
+PYTHONPATH=. python3 scripts/evaluate_proactivity_quality.py \
+  --stream bench/streams/proactivity/stream-ci.json --strategy both --seed 0 \
+  --json --metrics-out /tmp/proactivity-metrics.json
+```
+
+The file is UTF-8 JSON with sorted keys and a trailing newline:
+
+```json
+{
+  "format": "daythread.eval.metrics.v1",
+  "source": "proactivity",
+  "metrics": {
+    "proactivity.eval.stream-ci.bandit.budget_violations": 0,
+    "proactivity.eval.stream-ci.bandit.coverage": 1.0,
+    "proactivity.eval.stream-ci.bandit.fp_per_day": 0.0,
+    "proactivity.eval.stream-ci.bandit.interruption_cost": 0.0,
+    "proactivity.eval.stream-ci.bandit.precision_at_anchor": 1.0,
+    "proactivity.eval.stream-ci.bandit.recall_must": 1.0,
+    "proactivity.eval.stream-ci.static.budget_violations": 0,
+    "proactivity.eval.stream-ci.static.coverage": 1.0,
+    "proactivity.eval.stream-ci.static.fp_per_day": 0.0,
+    "proactivity.eval.stream-ci.static.interruption_cost": 0.0,
+    "proactivity.eval.stream-ci.static.precision_at_anchor": 1.0,
+    "proactivity.eval.stream-ci.static.recall_must": 1.0
+  }
+}
+```
+
+The closed name set is, for each selected strategy, the six metrics
+`precision_at_anchor`, `recall_must`, `fp_per_day`, `interruption_cost`,
+`budget_violations`, and `coverage`, named
+`proactivity.eval.<stream>.<strategy>.<metric>`; `<stream>` is the stream's
+`name`. `--strategy static` and `--strategy bandit` export the six names for
+that strategy only; `--strategy both` exports both sets (12 names). `counts` and
+`comparison` are not exported.
+
+`precision_at_anchor` is the only nullable metric. When it is `null` (no
+labelled anchors), its name is omitted from the document entirely; no
+placeholder or skipped list is emitted. Every other value is a finite JSON
+number.
+
+The document is written whenever metrics were produced, before the eval exit
+code is returned, so a gate-failing run (including `baseline_drift`, exit `1`)
+still leaves the document for trend tools and CI annotations. Input errors
+(`stream error:`, `gate error:`, `baseline error:`, exit `2`) write no document.
+`--json` stdout is unchanged and the document goes only to the file. An
+unwritable or invalid `--metrics-out` path prints `metrics error: <message>` on
+stderr, exits `2` without a traceback, and takes precedence over an eval gate
+failure.

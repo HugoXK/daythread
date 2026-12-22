@@ -2,6 +2,7 @@
 import contextlib
 import io
 import json
+import math
 import tempfile
 import unittest
 from datetime import datetime, timezone
@@ -505,6 +506,149 @@ class BaselineDriftTest(unittest.TestCase):
         code, out, _ = _cli(["--stream", str(CI), "--strategy", "static", "--json", "--seed", "0"])
         self.assertEqual(code, 0)
         self.assertNotIn("drift", json.loads(out))
+
+
+class MetricsExportTest(unittest.TestCase):
+    METRICS = ("precision_at_anchor", "recall_must", "fp_per_day",
+               "interruption_cost", "budget_violations", "coverage")
+
+    def _expected(self, report, strategies):
+        expected = {}
+        for strategy in strategies:
+            for metric in self.METRICS:
+                value = report["strategies"][strategy][metric]
+                if value is None:
+                    continue
+                name = "proactivity.eval.{}.{}.{}".format(report["stream"], strategy, metric)
+                expected[name] = value
+        return expected
+
+    def test_both_exports_exact_closed_document(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.json"
+            code, out, err = _cli([
+                "--stream", str(CI), "--strategy", "both", "--seed", "0",
+                "--json", "--metrics-out", str(path),
+            ])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(err, "")
+            report = json.loads(out)
+            self.assertTrue(report["gate"]["passed"])
+            raw = path.read_text(encoding="utf-8")
+            self.assertTrue(raw.endswith("\n"))
+            doc = json.loads(raw)
+            expected = self._expected(report, ("static", "bandit"))
+            self.assertEqual(len(expected), 12)
+            self.assertEqual(doc, {"format": "daythread.eval.metrics.v1",
+                                   "source": "proactivity", "metrics": expected})
+            self.assertEqual(raw, json.dumps(doc, indent=2, sort_keys=True) + "\n")
+            for value in doc["metrics"].values():
+                self.assertNotIsInstance(value, bool)
+                self.assertIsInstance(value, (int, float))
+                self.assertTrue(math.isfinite(value))
+
+    def test_strategy_subsets_and_json_stdout_unchanged(self):
+        for strategy in ("static", "bandit"):
+            with self.subTest(strategy), tempfile.TemporaryDirectory() as tmp:
+                path = Path(tmp) / "metrics.json"
+                base = ["--stream", str(CI), "--strategy", strategy, "--seed", "0", "--json"]
+                plain_code, plain_out, plain_err = _cli(base)
+                code, out, err = _cli(base + ["--metrics-out", str(path)])
+                self.assertEqual(code, plain_code)
+                self.assertEqual(out, plain_out)
+                self.assertEqual(err, plain_err)
+                report = json.loads(out)
+                expected = self._expected(report, (strategy,))
+                self.assertEqual(len(expected), 6)
+                doc = json.loads(path.read_text(encoding="utf-8"))
+                self.assertEqual(doc["metrics"], expected)
+
+    def test_null_precision_is_omitted_and_run_exit_is_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            stream = json.loads(CI.read_text(encoding="utf-8"))
+            stream["name"] = "stream-no-labels"
+            for event in stream["events"]:
+                event.pop("label", None)
+            crafted = Path(tmp) / "stream.json"
+            crafted.write_text(json.dumps(stream), encoding="utf-8")
+            path = Path(tmp) / "metrics.json"
+            code, out, err = _cli([
+                "--stream", str(crafted), "--strategy", "both", "--seed", "0",
+                "--json", "--metrics-out", str(path),
+            ])
+            self.assertEqual(code, 1, err)
+            self.assertIn("gate failure", err)
+            report = json.loads(out)
+            self.assertFalse(report["gate"]["passed"])
+            for strategy in ("static", "bandit"):
+                self.assertIsNone(report["strategies"][strategy]["precision_at_anchor"])
+            expected = self._expected(report, ("static", "bandit"))
+            self.assertEqual(len(expected), 10)
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(doc["metrics"], expected)
+            self.assertFalse(any(name.endswith(".precision_at_anchor")
+                                 for name in doc["metrics"]))
+
+    def test_gate_failing_result_still_exports(self):
+        metrics = {"precision_at_anchor": 1.0, "recall_must": 0.0, "fp_per_day": 0.0,
+                   "interruption_cost": 0.0, "budget_violations": 0, "coverage": 1.0}
+        fake = {
+            "format": "daythread.proactivity_quality.v1", "stream": "stream-ci",
+            "seed": 0, "weeks": 2, "strategies": {"static": dict(metrics),
+            "bandit": dict(metrics)}, "replay_identical": True,
+            "gate": {"passed": False, "failures": {"static": ["recall_must"],
+                                                    "bandit": ["recall_must"]}},
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "metrics.json"
+            with mock.patch.object(em, "evaluate", return_value=(fake, 1)):
+                code, out, err = _cli([
+                    "--stream", str(CI), "--strategy", "both", "--seed", "0",
+                    "--json", "--metrics-out", str(path),
+                ])
+            self.assertEqual(code, 1)
+            self.assertIn("gate failure", err)
+            self.assertFalse(json.loads(out)["gate"]["passed"])
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            self.assertEqual(len(doc["metrics"]), 12)
+
+    def test_input_errors_do_not_write_metrics(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            cases = (
+                ("stream", ["--stream", str(directory / "missing-stream.json"), "--json"]),
+                ("gate", ["--stream", str(CI), "--min-precision", "1.01", "--json"]),
+                ("baseline", ["--stream", str(CI), "--baseline",
+                              str(directory / "missing-baseline.json"), "--json"]),
+            )
+            for label, args in cases:
+                with self.subTest(label):
+                    path = directory / (label + ".json")
+                    code, out, err = _cli(args + ["--metrics-out", str(path)])
+                    self.assertEqual(code, 2)
+                    self.assertEqual(out, "")
+                    self.assertIn(label + " error:", err)
+                    self.assertFalse(path.exists())
+
+    def test_unwritable_metrics_path_exits_two_without_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "missing" / "metrics.json"
+            code, out, err = _cli([
+                "--stream", str(CI), "--json", "--metrics-out", str(path),
+            ])
+            self.assertEqual(code, 2)
+            self.assertEqual(out, "")
+            self.assertIn("metrics error:", err)
+            self.assertNotIn("Traceback", err)
+
+    def test_opt_in_creates_no_file_without_flag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            code, out, err = _cli(["--stream", str(CI), "--json", "--seed", "0"])
+            self.assertEqual(code, 0, err)
+            self.assertEqual(err, "")
+            self.assertEqual(list(directory.iterdir()), [])
+            self.assertFalse((directory / "metrics.json").exists())
 
 
 if __name__ == "__main__":
