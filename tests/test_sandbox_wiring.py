@@ -205,6 +205,50 @@ class SandboxWiringTest(unittest.TestCase):
         # The legacy backend keeps inheriting the parent environment.
         self.assertIsNone(self._plan("none").env)
 
+    def test_bwrap_env_allow_uses_filtered_plan_environment(self):
+        profile = SandboxProfile(env_allow=("DT_TOKEN",))
+        set_setting(self.conn, "sandbox.backend", "bwrap")
+        with mock.patch("daythread.sandbox.shutil.which",
+                        return_value="/usr/bin/bwrap"), \
+                mock.patch.dict(os.environ,
+                                {"DT_TOKEN": "s3cret",
+                                 "DT_CANARY": "must-not-pass",
+                                 "PATH": "/usr/bin:/bin"}, clear=False):
+            plan = sandbox.wrap_plan(
+                ["echo", "hi"], self.conn, self.home, profile=profile)
+        self.assertEqual(plan.backend, "bwrap")
+        self.assertIsNone(sandbox.enforceability(profile, "bwrap"))
+        env = plan.environment()
+        self.assertEqual(env["DT_TOKEN"], "s3cret")
+        self.assertEqual(env["PATH"], "/usr/bin:/bin")
+        self.assertEqual(env["HOME"], str(self.home))
+        self.assertIn("TMPDIR", env)
+        self.assertNotIn("DT_CANARY", env)
+        self.assertFalse([item for item in plan.argv
+                          if item.startswith("DT_TOKEN=")])
+        self.assertNotIn("s3cret", repr(plan.argv))
+
+    def test_bwrap_env_allow_canary_not_in_env_or_argv(self):
+        profile = SandboxProfile(env_allow=("DT_TOKEN",))
+        self.assertIsNone(sandbox.enforceability(profile, "bwrap"))
+        with mock.patch.dict(os.environ,
+                             {"DT_TOKEN": "s3cret-canary",
+                              "DT_CANARY": "must-not-pass"}, clear=False):
+            plan = self._plan("bwrap", profile=profile)
+        env = plan.environment()
+        self.assertEqual(env["DT_TOKEN"], "s3cret-canary")
+        self.assertNotIn("DT_CANARY", env)
+        self.assertNotIn("s3cret-canary", repr(plan.argv))
+        self.assertNotIn("must-not-pass", repr(plan.argv))
+        self.assertFalse([item for item in plan.argv
+                          if item.startswith("DT_TOKEN=")])
+        with mock.patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("DT_TOKEN", None)
+            missing = self._plan("bwrap", profile=profile)
+        self.assertNotIn("DT_TOKEN", missing.environment())
+        self.assertFalse([item for item in missing.argv
+                          if item.startswith("DT_TOKEN=")])
+
     def test_docker_emits_the_declared_limits_and_env_names(self):
         # #299 carries the flags; this slice keeps their `-e` spelling and
         # asserts an undeclared profile still carries none of them.
@@ -582,6 +626,42 @@ class SandboxWiringTest(unittest.TestCase):
             main(["--home", str(self.home), "doctor"])
         self.assertIn("sandbox:     bwrap", out.getvalue())
         self.assertIn("sandbox_tools:", out.getvalue())
+
+    def test_doctor_reports_job_object_network_refusal(self):
+        import io
+        from contextlib import redirect_stdout
+
+        from daythread import tools as tools_module
+        from daythread.cli import main
+
+        limits = SandboxProfile(
+            max_memory_mb=128, max_cpu_seconds=2, max_processes=4)
+
+        class _Spec:
+            isolated = True
+
+            def __init__(self, name, network):
+                self.name = name
+                self.network = network
+                self.sandbox_profile = limits
+
+        specs = {
+            "no_network": _Spec("no_network", False),
+            "with_network": _Spec("with_network", True),
+        }
+        set_setting(self.conn, "sandbox.backend", "job-object")
+        out = io.StringIO()
+        with mock.patch.object(tools_module, "TOOLS", specs), \
+                redirect_stdout(out):
+            main(["--home", str(self.home), "doctor"])
+        lines = {line.split()[1]: line
+                 for line in out.getvalue().splitlines()
+                 if line.startswith("sandbox_tool:")}
+        self.assertIn("refused:", lines["no_network"])
+        self.assertIn("allow_network=False", lines["no_network"])
+        self.assertNotIn("enforceable", lines["no_network"])
+        self.assertTrue(
+            lines["with_network"].endswith(" enforceable"), lines["with_network"])
 
 
 if __name__ == "__main__":

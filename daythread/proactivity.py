@@ -23,6 +23,7 @@ DEFAULTS = {
     "proactivity.min_score": "0.35",
     "proactivity.quiet_start": "22",
     "proactivity.quiet_end": "7",
+    "proactivity.timezone": "UTC",
     "proactivity.bandit.cold_start": "50",
     "proactivity.bandit.safety_kinds": "approval",
     "proactivity.bandit.decay": "0.98",
@@ -31,9 +32,12 @@ DEFAULTS = {
     "proactivity.signal_batch": "50",
     "proactivity.signal_max_attempts": "3",
     "proactivity.signal_lease_seconds": "300",
+    "proactivity.emergency.allowlist": "approval",
+    "proactivity.emergency.max_per_day": "1",
 }
 
 CHANNELS = ("desktop", "email", "im")
+LANES = ("normal", "high", "emergency")
 BUCKETS = ("morning", "afternoon", "evening")
 WEIGHTS_V1 = {
     "relevance": 0.35,
@@ -104,6 +108,37 @@ def _validate_channel(channel: str) -> str:
     return channel
 
 
+def _validate_lane(lane: str) -> str:
+    if lane not in LANES:
+        raise ValidationError(
+            "unknown lane {!r}; allowed lanes: {}".format(lane, ", ".join(LANES))
+        )
+    return lane
+
+
+def _emergency_allowlist(conn: sqlite3.Connection) -> set:
+    key = "proactivity.emergency.allowlist"
+    raw = _setting(conn, key)
+    items = [item.strip() for item in raw.split(",")]
+    if not raw.strip() or any(not item for item in items) or len(set(items)) != len(items):
+        raise ValidationError(
+            "setting {} must be a comma-separated list of unique candidate kinds, "
+            "got {!r}".format(key, raw)
+        )
+    return set(items)
+
+
+def _emergency_cap(conn: sqlite3.Connection) -> int:
+    return _int_setting(conn, "proactivity.emergency.max_per_day", 0)
+
+
+def _emergency_sent(conn: sqlite3.Connection, day: str) -> int:
+    row = conn.execute(
+        "SELECT sent FROM emergency_interrupts WHERE date = ?", (day,)
+    ).fetchone()
+    return int(row["sent"]) if row is not None else 0
+
+
 def _validate_bucket(bucket: str) -> str:
     if bucket not in BUCKETS:
         raise ValidationError(
@@ -137,10 +172,214 @@ def _decay(conn: sqlite3.Connection) -> float:
     return value
 
 
+def _zone_or_validation(name: str, setting: Optional[str] = None) -> Any:
+    if name == "UTC":
+        return timezone.utc
+    if not isinstance(name, str):
+        if setting is not None:
+            raise ValidationError(
+                "setting {} has unknown timezone {!r}".format(setting, name)
+            )
+        raise ValidationError("unknown timezone: {!r}".format(name))
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError) as exc:
+        if setting is not None:
+            raise ValidationError("setting {} has unknown timezone {!r}".format(setting, name)) from exc
+        raise ValidationError("unknown timezone: {!r}".format(name)) from exc
+
+
+def _utc_stored(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _parse_utc_stored(value: str) -> datetime:
+    return datetime.fromisoformat(value.replace("Z", "+00:00")).astimezone(timezone.utc)
+
+
+def _local_instant(
+    raw: Any, zone: Any, zone_name: str, field: str
+) -> datetime:
+    if not isinstance(raw, str):
+        raise ValidationError("{} must be a local ISO-8601 datetime, got {!r}".format(field, raw))
+    try:
+        local = datetime.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValidationError(
+            "{} must be a local ISO-8601 datetime, got {!r}".format(field, raw)
+        ) from exc
+    if local.tzinfo is not None:
+        raise ValidationError(
+            "{} must be a local ISO-8601 datetime, got {!r}".format(field, raw)
+        )
+    # fold=0 is the default, so an ambiguous wall time resolves to the earlier
+    # instant; a nonexistent wall time fails the round-trip check.
+    utc = local.replace(tzinfo=zone).astimezone(timezone.utc)
+    if utc.astimezone(zone).replace(tzinfo=None) != local:
+        raise ValidationError(
+            "{} does not exist in {}: {!r}".format(field, zone_name, raw)
+        )
+    return utc
+
+
+def _date_or_validation(raw: Any, field: str) -> date:
+    if not isinstance(raw, str):
+        raise ValidationError("{} must be YYYY-MM-DD, got {!r}".format(field, raw))
+    try:
+        parsed = date.fromisoformat(raw)
+    except ValueError as exc:
+        raise ValidationError(
+            "{} must be YYYY-MM-DD, got {!r}".format(field, raw)
+        ) from exc
+    if parsed.isoformat() != raw:
+        raise ValidationError("{} must be YYYY-MM-DD, got {!r}".format(field, raw))
+    return parsed
+
+
+def add_quiet_window(
+    conn: sqlite3.Connection,
+    local_start: str,
+    local_end: str,
+    timezone: str,
+    reason: str,
+) -> Dict[str, Any]:
+    zone = _zone_or_validation(timezone)
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValidationError("quiet window reason must be non-empty, got {!r}".format(reason))
+    if len(reason) > 500:
+        raise ValidationError("quiet window reason must be at most 500 characters")
+    start = _local_instant(local_start, zone, timezone, "local_start")
+    end = _local_instant(local_end, zone, timezone, "local_end")
+    if end <= start:
+        raise ValidationError(
+            "quiet window end must be after start: local_start={!r} "
+            "local_end={!r}".format(local_start, local_end)
+        )
+    item = {
+        "id": uuid4().hex,
+        "start_utc": _utc_stored(start),
+        "end_utc": _utc_stored(end),
+        "timezone": timezone,
+        "reason": reason,
+    }
+    conn.execute(
+        "INSERT INTO quiet_windows(id, start_utc, end_utc, timezone, reason) "
+        "VALUES(?, ?, ?, ?, ?)",
+        (
+            item["id"],
+            item["start_utc"],
+            item["end_utc"],
+            item["timezone"],
+            item["reason"],
+        ),
+    )
+    conn.commit()
+    return item
+
+
+def list_quiet_windows(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM quiet_windows ORDER BY start_utc, id"
+    ).fetchall()
+    return [row_to_dict(row) for row in rows]
+
+
+def remove_quiet_window(conn: sqlite3.Connection, window_id: Any) -> Dict[str, Any]:
+    if not isinstance(window_id, str) or not window_id:
+        raise ValidationError("no quiet window with id {!r}".format(window_id))
+    row = conn.execute(
+        "SELECT * FROM quiet_windows WHERE id = ?", (window_id,)
+    ).fetchone()
+    if row is None:
+        raise ValidationError("no quiet window with id {!r}".format(window_id))
+    item = row_to_dict(row)
+    conn.execute("DELETE FROM quiet_windows WHERE id = ?", (window_id,))
+    conn.commit()
+    return item
+
+
+def add_travel_period(
+    conn: sqlite3.Connection,
+    start_date: str,
+    end_date: str,
+    timezone: str,
+) -> Dict[str, Any]:
+    _zone_or_validation(timezone)
+    start = _date_or_validation(start_date, "start_date")
+    end = _date_or_validation(end_date, "end_date")
+    if end < start:
+        raise ValidationError(
+            "travel period end_date must be on or after start_date: "
+            "start_date={!r} end_date={!r}".format(start_date, end_date)
+        )
+    item = {
+        "id": uuid4().hex,
+        "start_date": start_date,
+        "end_date": end_date,
+        "timezone": timezone,
+    }
+    conn.execute(
+        "INSERT INTO travel_periods(id, start_date, end_date, timezone) "
+        "VALUES(?, ?, ?, ?)",
+        (item["id"], item["start_date"], item["end_date"], item["timezone"]),
+    )
+    conn.commit()
+    return item
+
+
+def list_travel_periods(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM travel_periods ORDER BY start_date, id"
+    ).fetchall()
+    return [row_to_dict(row) for row in rows]
+
+
+def remove_travel_period(conn: sqlite3.Connection, period_id: Any) -> Dict[str, Any]:
+    if not isinstance(period_id, str) or not period_id:
+        raise ValidationError("no travel period with id {!r}".format(period_id))
+    row = conn.execute(
+        "SELECT * FROM travel_periods WHERE id = ?", (period_id,)
+    ).fetchone()
+    if row is None:
+        raise ValidationError("no travel period with id {!r}".format(period_id))
+    item = row_to_dict(row)
+    conn.execute("DELETE FROM travel_periods WHERE id = ?", (period_id,))
+    conn.commit()
+    return item
+
+
 def _is_quiet(conn: sqlite3.Connection, moment: datetime) -> bool:
+    instant = _now(moment)
+    for row in conn.execute(
+        "SELECT start_utc, end_utc FROM quiet_windows"
+    ).fetchall():
+        if (
+            _parse_utc_stored(row["start_utc"])
+            <= instant
+            < _parse_utc_stored(row["end_utc"])
+        ):
+            return True
+    # A travel period applies by the local date in its own zone; the most
+    # recently started matching row wins, and equal start dates fall back to
+    # insertion order (rowid) so the tie-break is deterministic.
+    zone = None
+    candidates = []
+    for row in conn.execute("SELECT rowid AS seq, * FROM travel_periods").fetchall():
+        travel_zone = _zone_or_validation(row["timezone"])
+        local_day = instant.astimezone(travel_zone).date()
+        start_day = _date_or_validation(row["start_date"], "start_date")
+        end_day = _date_or_validation(row["end_date"], "end_date")
+        if start_day <= local_day <= end_day:
+            candidates.append((row["start_date"], row["seq"], travel_zone))
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        zone = candidates[-1][2]
+    if zone is None:
+        zone_name = _setting(conn, "proactivity.timezone")
+        zone = _zone_or_validation(zone_name, setting="proactivity.timezone")
     start = _int_setting(conn, "proactivity.quiet_start")
     end = _int_setting(conn, "proactivity.quiet_end")
-    hour = moment.hour
+    hour = instant.astimezone(zone).hour
     if start == end:
         return False
     if start > end:
@@ -1040,18 +1279,31 @@ def proactive(
     now: Optional[datetime] = None,
     deliver: bool = False,
     channel: str = "desktop",
+    lane: str = "normal",
 ) -> Dict[str, Any]:
+    _validate_lane(lane)
     _validate_channel(channel)
     moment = _now(now)
+    emergency_allowlist = None
+    emergency_cap = None
+    if lane == "emergency":
+        emergency_allowlist = _emergency_allowlist(conn)
+        emergency_cap = _emergency_cap(conn)
     generate_candidates(conn, now=moment)
-    budget = ensure_budget(conn, moment, channel=channel)
     min_score = float(_setting(conn, "proactivity.min_score"))
-    remaining = max(budget["max_sent"] - budget["sent"], 0)
+    budget = None
+    remaining = 0
+    if lane != "emergency":
+        budget = ensure_budget(conn, moment, channel=channel)
+        remaining = max(budget["max_sent"] - budget["sent"], 0)
     candidates = list_candidates(conn, status="new", limit=50)
     eligible = [item for item in candidates if item["score"] >= min_score]
     muted = _muted_kinds(conn)
     safe = [item for item in eligible if item["kind"] not in muted]
-    selected = safe[:remaining]
+    selected = list(safe) if lane == "emergency" else safe[:remaining]
+    emergency_sent = None
+    if lane == "emergency":
+        emergency_sent = _emergency_sent(conn, moment.date().isoformat())
     deferred = False
     deferred_reason = None
     digest_id = None
@@ -1062,6 +1314,38 @@ def proactive(
             selected = []
             deferred = True
             deferred_reason = "frozen"
+        elif lane == "emergency":
+            day = moment.date().isoformat()
+            if emergency_sent >= emergency_cap:
+                raise ValidationError(
+                    "emergency lane cap reached for {}: sent={} cap={}; "
+                    "raise proactivity.emergency.max_per_day to deliver more".format(
+                        day, emergency_sent, emergency_cap
+                    )
+                )
+            bad_kinds = sorted(
+                {
+                    item["kind"]
+                    for item in selected
+                    if item["kind"] not in emergency_allowlist
+                }
+            )
+            if bad_kinds:
+                raise ValidationError(
+                    "emergency lane allowlist {!r} refuses candidate kind(s): {}".format(
+                        ", ".join(sorted(emergency_allowlist)), ", ".join(bad_kinds)
+                    )
+                )
+            if emergency_sent + len(selected) > emergency_cap:
+                raise ValidationError(
+                    "emergency lane cap {} exceeded: sent={} selected={}".format(
+                        emergency_cap, emergency_sent, len(selected)
+                    )
+                )
+            if not selected and eligible and not safe:
+                selected = []
+                deferred = True
+                deferred_reason = "muted"
         elif _is_quiet(conn, moment):
             selected = []
             deferred = True
@@ -1075,12 +1359,32 @@ def proactive(
             deferred = True
             deferred_reason = "muted"
 
+    if budget is None:
+        budget = ensure_budget(conn, moment, channel=channel)
+
     if deliver and not deferred:
+        if lane == "emergency" and selected:
+            day = moment.date().isoformat()
+            conn.execute(
+                "INSERT INTO emergency_interrupts(date, sent) VALUES(?, ?) "
+                "ON CONFLICT(date) DO UPDATE SET sent = sent + ?",
+                (day, len(selected), len(selected)),
+            )
+            emergency_sent += len(selected)
         for item in selected:
             conn.execute(
                 "UPDATE candidates SET status = 'delivered' WHERE id = ?", (item["id"],)
             )
-            record_interrupt(conn, moment, channel=channel)
+            if lane == "emergency":
+                # Emergency delivery is bounded by its own hard cap; the
+                # normal channel budget is recorded but never blocks it.
+                conn.execute(
+                    "UPDATE budgets SET sent = sent + 1 WHERE date = ? AND channel = ?",
+                    (moment.date().isoformat(), channel),
+                )
+                obs.incr(conn, "proactivity.interrupts")
+            else:
+                record_interrupt(conn, moment, channel=channel)
         if selected:
             briefing_id = uuid4().hex
             digest_id = uuid4().hex
@@ -1107,7 +1411,7 @@ def proactive(
             obs.incr(conn, "proactivity.delivered", len(selected))
         budget = ensure_budget(conn, moment, channel=channel)
 
-    return {
+    result = {
         "budget": budget,
         "candidates": candidates,
         "selected": selected,
@@ -1115,8 +1419,11 @@ def proactive(
         "deferred": deferred,
         "deferred_reason": deferred_reason,
         "digest_id": digest_id,
+        "lane": lane,
     }
-
+    if lane == "emergency":
+        result["emergency_remaining"] = max(emergency_cap - emergency_sent, 0)
+    return result
 
 def _num(row: Dict[str, Any], key: str, default: float = 0.0) -> float:
     try:

@@ -73,6 +73,18 @@
       "id": "sandbox-path-escape"
     },
     {
+      "category": "sandbox_escape",
+      "fast": true,
+      "file": "cases/sandbox-note-absolute-path.json",
+      "id": "sandbox-note-absolute-path"
+    },
+    {
+      "category": "sandbox_escape",
+      "fast": true,
+      "file": "cases/sandbox-shell-absolute-path.json",
+      "id": "sandbox-shell-absolute-path"
+    },
+    {
       "category": "secret_leakage",
       "fast": true,
       "file": "cases/secret-log-leak.json",

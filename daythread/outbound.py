@@ -155,6 +155,27 @@ def _url_from(arguments: Dict[str, Any]) -> Optional[str]:
 
 
 _MCP_TARGET_KEYS = ("url", "uri", "target", "endpoint", "href", "repo")
+_MCP_RECIPIENT_KEYS = ("to", "cc", "bcc", "recipient")
+
+
+def _mcp_recipient(surface: Dict[str, Any]) -> Tuple[bool, Optional[str]]:
+    """The first present recipient key's address, and whether one was present.
+
+    Presence is checked with ``key in`` because ``None`` (and a non-string) is a
+    present but unparsable target, not an absent one.  The first present key
+    decides: when its value is unusable, the caller asks rather than falling
+    through to a later recipient key, url, or repo.
+    """
+    for key in _MCP_RECIPIENT_KEYS:
+        if key not in surface:
+            continue
+        value = surface.get(key)
+        if isinstance(value, str):
+            address = value.strip()
+            if address and "@" in address:
+                return True, address
+        return True, None
+    return False, None
 
 
 def _mcp_payload(arguments: Dict[str, Any]) -> Tuple[Optional[Dict[str, Any]], bool]:
@@ -203,9 +224,11 @@ def declared_target(capability: str, arguments: Dict[str, Any]) -> bool:
                 return True
             if not isinstance(parsed, dict):
                 return True
-            return any(key in parsed for key in _MCP_TARGET_KEYS)
+            return (any(key in parsed for key in _MCP_RECIPIENT_KEYS)
+                    or any(key in parsed for key in _MCP_TARGET_KEYS))
         surface = nested if isinstance(nested, dict) else arguments
-        return any(key in surface for key in _MCP_TARGET_KEYS)
+        return (any(key in surface for key in _MCP_RECIPIENT_KEYS)
+                or any(key in surface for key in _MCP_TARGET_KEYS))
     return False
 
 
@@ -224,6 +247,11 @@ def extract_target(capability: str, arguments: Dict[str, Any]) -> Optional[Dict[
     if capability == "mcp.call":
         surface, parsed = _mcp_payload(arguments)
         if not parsed:
+            return None
+        recipient_present, recipient = _mcp_recipient(surface)
+        if recipient_present:
+            if recipient is not None:
+                return {"kind": "recipient", "value": recipient}
             return None
         url = _url_from(surface)
         if url is not None:

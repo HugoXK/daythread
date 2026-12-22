@@ -352,6 +352,19 @@ def load_master_key_material(
     return key
 
 
+def read_master_key_material(home: Path) -> Optional[bytes]:
+    """Read an existing root key read-only; a keychain/file conflict is refused."""
+    home = Path(home)
+    backend = keychain.default_backend(home)
+    entry = None
+    if backend is not None and backend.available():
+        entry = backend.get()
+    file_key = _read_master_file(home)
+    if entry is not None and file_key is not None and not hmac.compare_digest(entry, file_key):
+        raise RootKeyMismatch("root key mismatch between the OS keychain and master.key")
+    return entry if entry is not None else file_key
+
+
 def load_or_create_master_key(
     home: Path, conn: Optional[sqlite3.Connection] = None
 ) -> bytes:

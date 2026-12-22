@@ -17,6 +17,29 @@ hosted multi-tenant isolation.
 | Audit, metrics, run ledger | `daythread.db` | operational | retention, tamper-evident run hash chain |
 | Connector cursors | `connector_state` | opaque provider IDs | local-only, clearable per connector |
 
+### Generated data inventory
+
+`dt compliance inventory [--out FILE]` generates the schema-level inventory from
+the live database instead of a hand-maintained list. It writes a `0600` JSON
+document (default `home/compliance-inventory.json`; `--out` overrides the path)
+with `generated_at`, `schema_version` and one entry per live table/column
+carrying `table`, `column`, `purpose`, `classification`, `retention`,
+`encrypted` and `sync_included`. `classification` is one of `public`,
+`personal`, `sensitive`, `secret` or `operational`; `purpose` and `retention`
+are the checked-in registry's wording, not invented at render time.
+
+The generator reads only `sqlite_master` and `PRAGMA table_info`; it never
+selects user rows, so the output contains no sample values and no secret
+settings. The only exclusions are SQLite internal tables (`sqlite_%`) and FTS
+virtual tables with their shadow tables (`<virtual-table>_*`, e.g. `facts_fts`
+and `facts_fts_data`); every other live table and column must be listed in the
+checked-in registry in `daythread/compliance.py`. A migration that outpaces the
+registry fails closed: the command exits non-zero with
+`unclassified column: <table>.<column>` (or `unclassified table: <table>`) and
+writes no output file (an existing target is left untouched). What remains
+human attestation is the review of each purpose and retention wording; the
+registry is reviewed like any other mapping.
+
 ## 2. Lawful basis and consent
 
 - Local use is under the operator's control; no telemetry is sent.
@@ -34,7 +57,38 @@ hosted multi-tenant isolation.
 - Model egress can be disabled with `dt config set model.egress local_only`.
 - Webhooks require per-source HMAC secrets and a timestamp replay window.
 
-## 3. Data subject rights (DSAR)
+## 3. DPIA template
+
+`daythread.compliance.dpia(conn, *, approve=False, reviewer=None)` builds a
+Data Protection Impact Assessment (DPIA) template from the schema-derived
+inventory and non-value metadata; `daythread.compliance.write_dpia(conn, out,
+*, approve=False, reviewer=None)` writes the same payload to `out` as `0600`
+JSON (`indent=2, sort_keys=True, ensure_ascii=False`) and returns `Path(out)`.
+The payload has exactly eight top-level fields: `format`
+(`daythread.compliance.dpia.v1`), `generated_at`, `schema_version`,
+`data_categories` (every classification in inventory order, with sorted
+`table.column` names), `taint_sources` (the known entity types and observed
+counts by `entity_type`/`taint`, with no entity or source-event ids),
+`egress_points` (fixed non-sensitive egress settings plus connector, webhook
+and MCP ids/status only; no command, args, env or secret values),
+`mitigations` (the control list in `_controls()` order) and `review`.
+`dpia()` reads the inventory in one call, so an unclassified table or column
+fails closed with `UnclassifiedSchemaError` before any output is written.
+
+The human reviewer gate is explicit: a draft has `review == {"status":
+"draft", "reviewer": null, "reviewed_at": null}` and passing a reviewer
+without `approve=True` raises `ValidationError("DPIA reviewer requires
+approve=True")`. Approval requires `approve=True` and a non-empty string
+reviewer; otherwise `dpia()` and `write_dpia()` raise
+`ValidationError("approved DPIA requires a non-empty reviewer")` and
+`write_dpia()` leaves any existing target byte-identical. An approved review
+records the trimmed reviewer name and a UTC `reviewed_at` timestamp.
+
+Limits: approval is a human attestation recorded as a name, not identity
+verification; the template is not legal advice; there is no CLI yet (`dt
+compliance dpia` stays with follow-up S6) and no signed bundle yet (S5).
+
+## 4. Data subject rights (DSAR)
 
 ```bash
 dt privacy export --subject maya --out maya.json   # includes sensitive + history
@@ -49,7 +103,38 @@ Google/Microsoft/GitHub/Feishu/Lark, model providers, another device paired
 through sync, or previously exported backups. Those must be handled at the
 provider/backup level.
 
-## 4. Retention
+### DSAR SLA report
+
+```bash
+dt compliance dsar --subject maya --kind export \
+  --requested-at 2026-01-01T00:00:00+00:00 --sla-days 30
+dt --json compliance dsar --subject maya --kind delete \
+  --requested-at 2026-01-01T00:00:00+00:00
+```
+
+The report reads local audit rows only. For `--kind export` completion is the
+earliest `privacy.export` audit row for the subject, and for `--kind delete`
+the earliest `privacy.forget` row, with `requested_at <= ts <= now` (the
+request window); rows for another subject, another action, before
+`requested_at` or after `now` never complete the request. `--sla-days` defaults
+to 30 and the due time is `requested_at + sla_days days`. A request is
+`completed` when such a row exists and `pending` otherwise. `overdue` is true
+when a completion came after the due time, or a pending request is past due at
+`now`; `overdue_seconds` is the whole number of seconds past `due_at` (0 while
+not overdue) and `elapsed_seconds` is the whole seconds from `requested_at` to
+completion or `now`. The command prints one human line, or with `--json` one
+JSON document with keys `format`, `generated_at`, `subject_id`, `kind`,
+`requested_at`, `sla_days`, `due_at`, `completed`, `completed_at`,
+`completion_audit_id`, `status`, `overdue`, `overdue_seconds` and
+`elapsed_seconds`. Exit code is `0` when not overdue and `1` when overdue
+(pending past due or completed late), so a script can alert on it.
+
+Limits: completion is detected only from this database's local audit rows.
+Provider-side deletion, operator actions outside `dt privacy`, and another
+device's audit rows are not observed. The report is not a legal filing and
+does not send anything; it modifies no data and reads no fact content.
+
+## 5. Retention
 
 ```bash
 dt maintenance stats
@@ -60,7 +145,7 @@ The scheduler maintenance job also prunes according to
 `maintenance.retention_days` and `maintenance.keep_runs`. Pending runs are never
 pruned. Facts are user data and are not pruned automatically.
 
-## 5. Encryption and keys
+## 6. Encryption and keys
 
 - Secrets: AES-256-GCM with a per-device `master.key` (0600).
 - Sync/encrypted backups: scrypt-derived AES-GCM passphrase keys.
@@ -70,7 +155,51 @@ pruned. Facts are user data and are not pruned automatically.
 - Key loss means encrypted secrets/backups cannot be recovered. Back up
   `master.key` separately, or use passphrase-encrypted backups.
 
-## 6. Access control
+### Signed evidence bundle
+
+```bash
+dt --home ~/.daythread compliance bundle --out ~/evidence-bundle --key ~/.daythread/signing.seed
+dt --home /tmp/does-not-exist compliance verify ~/evidence-bundle --public-key <64-lowercase-hex>
+```
+
+`compliance bundle --out DIR --key SEED_FILE` snapshots the same evidence as
+`dt compliance evidence` into a new (or empty) directory with three files:
+`evidence.json` (plaintext `0600`, not encrypted), `manifest.json` (`0600`) and
+`manifest.sig` (`0600`). `manifest.json` has exactly the keys `format`
+(`daythread.compliance.bundle.v1`), `generated_at`, `signature_alg` (`ed25519`)
+and `files` (one entry for `evidence.json` with `path`, `size` and `sha256`).
+`manifest.sig` holds exactly 128 lowercase hex characters: the Ed25519
+signature over the raw `manifest.json` bytes, written with no trailing newline.
+The signing key is an operator-held 32-byte seed file following the connector
+signing contract: exactly 64 hex characters, a regular file, mode no wider than
+`0600`, symlinks refused, and the key must sit outside the bundle directory. No
+seed, public key, key id or key path is copied into the manifest or any bundle
+file.
+
+`compliance verify BUNDLE --public-key <hex>` receives the public key out of
+band (64 lowercase hex characters) and checks the bundle offline: it needs no
+home directory, database, network or socket, and writes nothing. It checks, in
+order: the public-key format (`public key must be 64 lowercase hex
+characters`); the real bundle directory (`bundle directory is not a directory:
+<path>`); the exact three-file layout (`bundle manifest missing or unreadable`,
+`bundle signature missing`, `bundle file missing: evidence.json`, `unexpected
+file in bundle: <name>`, `bundle file is not a regular file: <name>`); the
+manifest shape (`bundle manifest is malformed`, `bundle manifest file list
+mismatch`); the signature encoding and value (`bundle signature malformed`,
+`bundle signature mismatch`); the evidence digest (`bundle file unreadable:
+evidence.json`, `bundle file digest mismatch: evidence.json`); and finally that
+`evidence.json` decodes as a JSON object (`bundle evidence is not valid JSON`).
+
+Limits: this is integrity and key possession, not a legal certificate or an
+external timestamp — there is no TSA, transparency log, key distribution,
+revocation or identity attestation, and the verifier must trust the public key
+it was given. The signature proves the bundle bytes are intact and were signed
+by the holder of the matching seed; it does not prove the truth of the evidence
+content or legal compliance. Only `evidence.json` is bundled; inventory, DPIA,
+DSAR and retention proofs are not. Verification checks the bundle layout and
+digests; it does not inspect or vouch for the evidence content.
+
+## 7. Access control
 
 - Local API: bearer token in `api_token` (0600), Host allowlist, persistent
   per-token rate limit, loopback default.
@@ -80,7 +209,7 @@ pruned. Facts are user data and are not pruned automatically.
   proposals require approval and default to `taint=untrusted`.
 - Connector write actions: `external` risk, approval required, non-idempotent.
 
-## 7. Logging and monitoring
+## 8. Logging and monitoring
 
 - Audit log: `dt audit`, local SQLite.
 - Metrics: `dt metrics` and Prometheus `/metrics`; Grafana starter dashboard in
@@ -88,7 +217,7 @@ pruned. Facts are user data and are not pruned automatically.
 - Run ledger: `dt ledger <run> --verify` detects tampering.
 - Structured logging is opt-in via `DAYTHREAD_LOG_LEVEL`.
 
-## 8. SOC 2-style control mapping
+## 9. SOC 2-style control mapping
 
 | Control area | Daythread mechanism |
 |---|---|
@@ -99,7 +228,7 @@ pruned. Facts are user data and are not pruned automatically.
 | Data handling | sensitivity filters, DSAR, retention, encryption, encrypted backups |
 | Availability (A1) | atomic leases, resume/cancel, backup/restore, relay ETag conflicts |
 
-## 9. Incident response
+## 10. Incident response
 
 1. **Contain**: stop `dt serve`/relay; rotate `api_token` and relay tokens
    (`dt serve --rotate-token`, update `devices.json`).
@@ -111,7 +240,7 @@ pruned. Facts are user data and are not pruned automatically.
 5. **Notify**: follow applicable law/contracts; provide DSAR export on request.
 6. **Learn**: add a regression test or contract test; update this guide.
 
-## 10. Subprocessors and third parties
+## 11. Subprocessors and third parties
 
 | Provider | Purpose | Default |
 |---|---|---|
@@ -124,7 +253,7 @@ pruned. Facts are user data and are not pruned automatically.
 | MCP servers | optional tools | explicit registration + allowlist |
 | E2EE relay | optional sync | self-hosted |
 
-## 11. Known gaps
+## 12. Known gaps
 
 - No SOC 2/ISO certificate; no formal audit.
 - No HIPAA/BAA; health features are lifestyle support only.

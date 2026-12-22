@@ -28,10 +28,12 @@ from . import (
     approvals,
     breakers,
     budgets,
+    canary,
     consent,
     controls,
     dlp,
     events,
+    guardrails,
     obs,
     otel,
     outbound,
@@ -87,6 +89,15 @@ FINAL_STATES = (
     "compensated",
     "compensation_failed",
     "timed_out",
+)
+TOOL_CALL_STATUSES = (
+    "proposed",
+    "pending_approval",
+    "denied",
+    "completed",
+    "refused",
+    "malformed",
+    "ignored",
 )
 # A claim that races another writer is retried a bounded number of times with
 # exponential backoff; after that the caller gets a typed conflict, never a
@@ -454,6 +465,75 @@ def _drop_step_temp(step_temp: Optional[Path]) -> None:
         shutil.rmtree(str(step_temp), ignore_errors=True)
 
 
+_WINDOWS_LAUNCHER_FAILURE = re.compile(
+    r"sandbox_windows: (\S+) failed \(Win32 error (\d+)\)"
+)
+_LAUNCH_FAILED = 125  # daythread.sandbox_windows._LAUNCH_FAILED
+
+
+def _sandbox_violation(
+    backend: str, tool: str, returncode: int, stderr: str
+) -> Optional[Tuple[str, Dict[str, Any]]]:
+    """Classify only the two backend-reported denial shapes.
+
+    A normal non-zero exit, timeout, empty output, invalid JSON, ``ok:false``,
+    a wrap refusal, or the ``none`` backend is a tool failure, never a
+    violation.
+    """
+    if (
+        backend == "landlock"
+        and hasattr(signal, "SIGSYS")
+        and returncode == -signal.SIGSYS
+    ):
+        return "syscall", {"backend": "landlock", "tool": tool, "signal": "SIGSYS"}
+    if backend == "job-object" and returncode == _LAUNCH_FAILED:
+        for line in stderr.splitlines():
+            match = _WINDOWS_LAUNCHER_FAILURE.fullmatch(line)
+            if match:
+                return "launcher", {
+                    "backend": "job-object",
+                    "tool": tool,
+                    "api": match.group(1),
+                    "win32_error": int(match.group(2)),
+                }
+    return None
+
+
+def _record_sandbox_violation(
+    conn: sqlite3.Connection,
+    run_id: str,
+    step: Dict[str, Any],
+    backend: str,
+    returncode: int,
+    stderr: str,
+) -> None:
+    violation = _sandbox_violation(backend, step["tool"], returncode, stderr)
+    if violation is None:
+        return
+    kind, detail = violation
+    step_key = "{}:{}".format(run_id, step["id"])
+    conn.execute(
+        "INSERT INTO sandbox_violations(run_id, step_id, kind, detail, created_at) "
+        "VALUES(?, ?, ?, ?, ?)",
+        (
+            run_id,
+            step["id"],
+            kind,
+            json.dumps(detail, sort_keys=True, separators=(",", ":"), ensure_ascii=False),
+            utc_now(),
+        ),
+    )
+    conn.commit()
+    obs.audit(
+        conn,
+        "sandbox.violation",
+        actor="agent",
+        target=step_key,
+        detail=obs.redact(dict(detail)),
+    )
+    obs.incr(conn, "sandbox.denials.{}".format(kind))
+
+
 def _parse_progress_event(line: str) -> Optional[Dict[str, Any]]:
     try:
         payload = json.loads(line)
@@ -549,6 +629,7 @@ def _run_isolated(
         obs.audit(conn, "sandbox.unsupported", actor="agent", target=step_key,
                   detail=obs.redact(detail))
         raise
+    sandbox.note_fallback(conn, plan, step_key, step["tool"])
     proc = subprocess.Popen(
         list(plan.argv),
         stdout=subprocess.PIPE,
@@ -615,6 +696,9 @@ def _run_isolated(
         raise _TimerFired("isolated step timed out after {:.1f}s".format(timeout))
     stdout = "\n".join(stdout_lines)
     stderr = "".join(stderr_chunks)
+    _record_sandbox_violation(
+        conn, run_id, step, plan.backend, proc.returncode, stderr
+    )
     lines = [line for line in stdout.splitlines() if line.strip()]
     if not lines:
         raise RuntimeError(
@@ -715,6 +799,69 @@ def _join_reasons(*parts: Optional[str]) -> str:
     return "; ".join(part for part in parts if part)
 
 
+def _audit_outbound_blocked(
+    conn: sqlite3.Connection, step: Dict[str, Any], detail: Dict[str, Any]
+) -> None:
+    """Append one hash-only audit row for a denied outbound target."""
+    value = detail.get("value")
+    value_sha256 = (
+        hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
+        if value is not None
+        else None
+    )
+    obs.audit(
+        conn,
+        "outbound.blocked",
+        actor="agent",
+        target=step["id"],
+        detail={
+            "step_id": step["id"],
+            "tool": step["tool"],
+            "kind": detail.get("kind"),
+            "decision": "deny",
+            "reason": detail.get("reason") or detail.get("error"),
+            "matched": detail.get("matched"),
+            "value_sha256": value_sha256,
+        },
+    )
+
+
+def _outbound_decided(
+    conn: sqlite3.Connection,
+    step: Dict[str, Any],
+    effect: Optional[str],
+    detail: Optional[Dict[str, Any]],
+) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
+    """Emit the counter (and deny audit) for one gate decision.
+
+    A telemetry fault fails closed to deny; earlier committed telemetry stays.
+    """
+    if effect is None and detail is None:
+        return None, None
+    decision = "deny" if effect == "deny" else ("ask" if effect == "ask" else "allow")
+    info = detail or {}
+    try:
+        obs.incr(
+            conn,
+            {
+                "allow": "outbound.allowed",
+                "ask": "outbound.asked",
+                "deny": "outbound.blocked",
+            }[decision],
+        )
+        if decision == "deny":
+            _audit_outbound_blocked(conn, step, info)
+    except Exception:
+        return "deny", {
+            "kind": info.get("kind") or None,
+            "value": info.get("value") or None,
+            "decision": "deny",
+            "reason": "outbound telemetry failed",
+            "matched": None,
+        }
+    return effect, detail
+
+
 def _outbound_gate(
     conn: sqlite3.Connection, step: Dict[str, Any]
 ) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
@@ -726,7 +873,9 @@ def _outbound_gate(
             str(step.get("tool") or ""), step.get("args") or {}
         )
     except Exception:
-        return "deny", {"error": "outbound target extraction failed"}
+        return _outbound_decided(
+            conn, step, "deny", {"error": "outbound target extraction failed"}
+        )
     if not target:
         args = step.get("args") or {}
         tool = str(step.get("tool") or "")
@@ -735,31 +884,46 @@ def _outbound_gate(
         # therefore at most ask. `declared_target` reads the same shape
         # `extract_target` does, including `mcp.call`'s nested `arguments`.
         if outbound.declared_target(tool, args):
-            return "ask", {
+            return _outbound_decided(
+                conn,
+                step,
+                "ask",
+                {
+                    "kind": None,
+                    "value": None,
+                    "decision": "ask",
+                    "reason": "unparsable target",
+                    "matched": None,
+                },
+            )
+        return None, None
+    if not isinstance(target, dict):
+        return _outbound_decided(
+            conn,
+            step,
+            "ask",
+            {
                 "kind": None,
                 "value": None,
                 "decision": "ask",
                 "reason": "unparsable target",
                 "matched": None,
-            }
-        return None, None
-    if not isinstance(target, dict):
-        return "ask", {
-            "kind": None,
-            "value": None,
-            "decision": "ask",
-            "reason": "unparsable target",
-            "matched": None,
-        }
+            },
+        )
     kind, value = target.get("kind"), target.get("value")
     if kind is None or value is None:
-        return "ask", {
-            "kind": None,
-            "value": None,
-            "decision": "ask",
-            "reason": "unparsable target",
-            "matched": None,
-        }
+        return _outbound_decided(
+            conn,
+            step,
+            "ask",
+            {
+                "kind": None,
+                "value": None,
+                "decision": "ask",
+                "reason": "unparsable target",
+                "matched": None,
+            },
+        )
     try:
         result = outbound.classify(conn, str(kind), str(value))
     except Exception:
@@ -784,7 +948,57 @@ def _outbound_gate(
         "matched": matched,
     }
     effect = "deny" if decision == "deny" else ("ask" if decision == "ask" else None)
-    return effect, detail
+    return _outbound_decided(conn, step, effect, detail)
+
+
+def _audit_dlp_finding(
+    conn: sqlite3.Connection,
+    step: Dict[str, Any],
+    mode: str,
+    finding: Dict[str, Any],
+) -> None:
+    """Append one hash-only audit row for a DLP finding."""
+    obs.audit(
+        conn,
+        "dlp.finding",
+        actor="agent",
+        target=step["id"],
+        detail={
+            "step_id": step["id"],
+            "tool": step["tool"],
+            "mode": mode,
+            "kind": finding.get("kind"),
+            "severity": finding.get("severity"),
+            "span": finding.get("span"),
+            "sha256": finding.get("sha256"),
+            "detector": finding.get("detector"),
+        },
+    )
+
+
+def _dlp_telemetry(
+    conn: sqlite3.Connection,
+    step: Dict[str, Any],
+    mode: str,
+    findings: List[Dict[str, Any]],
+) -> bool:
+    """Emit the scan counter and per-finding counters/rows for one gate call.
+
+    Returns False when a telemetry write raised; the caller fails closed.
+    Earlier committed writes are left in place.
+    """
+    try:
+        obs.incr(conn, "dlp.scans")
+        for finding in findings:
+            severity = finding.get("severity")
+            if severity == dlp.SEVERITY_SECRET:
+                obs.incr(conn, "dlp.findings.secret")
+            elif severity == dlp.SEVERITY_PII:
+                obs.incr(conn, "dlp.findings.pii")
+            _audit_dlp_finding(conn, step, mode, finding)
+    except Exception:
+        return False
+    return True
 
 
 def _dlp_gate(
@@ -802,21 +1016,32 @@ def _dlp_gate(
         found = dlp.scan(text)
     except Exception:
         return "deny", {"mode": mode, "error": "dlp scan failed"}
-    if not found["count"]:
+    findings = found["findings"]
+    count = found["count"]
+    if not _dlp_telemetry(conn, step, mode, findings):
+        if findings:
+            return "deny", {
+                "mode": mode,
+                "count": count,
+                "findings": findings,
+                "error": "dlp telemetry failed",
+            }
+        return "deny", {"mode": mode, "error": "dlp telemetry failed"}
+    if not count:
         return None, None
     try:
-        preview = dlp.redact(text, found["findings"])
+        preview = dlp.redact(text, findings)
     except Exception:
         return "deny", {
             "mode": mode,
-            "count": found["count"],
-            "findings": found["findings"],
+            "count": count,
+            "findings": findings,
             "error": "dlp redaction failed",
         }
     detail = {
         "mode": mode,
-        "count": found["count"],
-        "findings": found["findings"],
+        "count": count,
+        "findings": findings,
         "preview": preview,
     }
     if mode == "block":
@@ -824,6 +1049,60 @@ def _dlp_gate(
     if mode == "ask":
         return "ask", detail
     return None, detail
+
+
+def _guardrail_gate(
+    conn: sqlite3.Connection, step: Dict[str, Any], spec: Any, run_id: Optional[str] = None
+) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
+    """Apply the guardrail output policy to external steps; fail closed."""
+    if spec.risk != "external":
+        return None, None
+    try:
+        text = _payload_text(step)
+        result = guardrails.policy(conn, text)
+        findings, allowlisted = result["findings"], result["allowlisted"]
+        action, mode = result["action"], result["mode"]
+    except Exception:
+        return "deny", {"error": "guardrail policy failed"}
+    if not findings and not allowlisted:
+        return None, None
+    try:
+        record_action = "warn" if action == "allow" else action
+        guardrails.record(
+            conn,
+            list(findings) + list(allowlisted),
+            "output",
+            record_action,
+            run_id=run_id,
+            text=text,
+        )
+    except Exception:
+        return "deny", {"error": "guardrail record failed"}
+    detail = {"mode": mode, "count": len(findings), "allowlisted": len(allowlisted)}
+    if action in ("block", "ask"):
+        return ("deny" if action == "block" else "ask"), detail
+    return None, detail
+
+
+def _canary_gate(
+    conn: sqlite3.Connection, step: Dict[str, Any], spec: Any, run_id: Optional[str] = None
+) -> "tuple[Optional[str], Optional[Dict[str, Any]]]":
+    if spec.risk != "external":
+        return None, None
+    try:
+        if canary.mode(conn) == "off":
+            return None, None
+        text = _payload_text(step)
+        findings = canary.find(conn, text)
+    except Exception:
+        return "deny", {"error": "canary check failed"}
+    if not findings:
+        return None, None
+    try:
+        guardrails.record(conn, findings, "output", "block", run_id=run_id, text=text)
+    except Exception:
+        return "deny", {"error": "canary record failed"}
+    return "deny", {"count": len(findings)}
 
 
 def _control_denial(
@@ -972,12 +1251,32 @@ def _audit_policy_denied(
     )
 
 
+def _taint_chain(sources: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """#53 S5: the source event behind each joined source, in reference order.
+
+    Only the stored source rows name where the taint came from; payload text,
+    message bodies and tool arguments never enter the chain. Missing
+    references are not sources and stay visible only through ``taint_missing``.
+    """
+    return [
+        {
+            "entity_type": row.get("entity_type"),
+            "entity_id": row.get("entity_id"),
+            "taint": taint_store.normalize(row.get("taint")),
+            "source_event_id": row.get("source_event_id"),
+        }
+        for row in sources
+    ]
+
+
 def _decisions(
     conn: sqlite3.Connection,
     steps: List[Dict[str, Any]],
     taint: str = "trusted",
     consult_consent: bool = True,
     trace: Optional[Dict[str, Any]] = None,
+    count_taint: bool = False,
+    run_id: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     rules, policy_version, policy_error = _policy_rules(conn)
     items = []
@@ -1006,8 +1305,15 @@ def _decisions(
             if step_sources or step_missing or step_taint != taint_store.TRUSTED:
                 item["effective_taint"] = step_taint
                 item["taint_sources"] = taint_store.source_ids(step_sources)
+                item["taint_chain"] = _taint_chain(step_sources)
                 if step_missing:
                     item["taint_missing"] = step_missing
+            if (
+                count_taint
+                and item["decision"] == "deny"
+                and item.get("effective_taint") == taint_store.UNTRUSTED
+            ):
+                obs.incr(conn, "taint.denied")
             _audit_policy_denied(conn, step, item, trace)
             items.append(item)
             continue
@@ -1034,6 +1340,9 @@ def _decisions(
         spec = get_tool(step["tool"])
         outbound_effect, outbound_detail = _outbound_gate(conn, step)
         dlp_effect, dlp_detail = _dlp_gate(conn, step)
+        guardrail_run_id = (trace or {}).get("run_id") or run_id
+        guardrail_effect, guardrail_detail = _guardrail_gate(conn, step, spec, guardrail_run_id)
+        canary_effect, canary_detail = _canary_gate(conn, step, spec, guardrail_run_id)
         control_reason = _control_denial(
             conn, spec, step, policy_version=policy_version, trace=trace
         )
@@ -1062,6 +1371,22 @@ def _decisions(
                     or "{} finding(s)".format((dlp_detail or {}).get("count", 0))
                 ),
             )
+        if guardrail_effect == "deny":
+            gr_info = guardrail_detail or {}
+            deny_reason = "guardrail block: {}".format(
+                gr_info.get("error") or "{} finding(s)".format(gr_info.get("count", 0))
+            )
+        elif guardrail_effect == "ask":
+            gr_info = guardrail_detail or {}
+            ask_reason = _join_reasons(
+                ask_reason,
+                "guardrail ask: {}".format(
+                    gr_info.get("error") or "{} finding(s)".format(gr_info.get("count", 0))
+                ),
+            )
+        if canary_effect == "deny":
+            info = canary_detail or {}
+            deny_reason = "canary block: {}".format(info.get("error") or "{} finding(s)".format(info.get("count", 0)))
         if control_reason:
             deny_reason = str(control_reason)
 
@@ -1113,11 +1438,14 @@ def _decisions(
             reason = _join_reasons(reason, "taint untrusted: untrusted input")
             item["decision"] = "ask"
             item["reason"] = reason
+            if count_taint:
+                obs.incr(conn, "taint.forced_approvals")
         if step_sources or step_missing or step_taint != taint_store.TRUSTED:
             # A clean step keeps the decision shape it shipped with; the taint
             # evidence appears only when the join has something to say.
             item["effective_taint"] = step_taint
             item["taint_sources"] = taint_store.source_ids(step_sources)
+            item["taint_chain"] = _taint_chain(step_sources)
             if step_missing:
                 item["taint_missing"] = step_missing
         if consent_id:
@@ -1126,8 +1454,18 @@ def _decisions(
             item["outbound"] = outbound_detail
         if dlp_detail is not None:
             item["dlp"] = dlp_detail
+        if guardrail_detail is not None:
+            item["guardrail"] = guardrail_detail
+        if canary_detail is not None:
+            item["canary"] = canary_detail
         if item["decision"] == "deny":
             _audit_policy_denied(conn, step, item, trace)
+        if (
+            count_taint
+            and item["decision"] == "deny"
+            and item.get("effective_taint") == taint_store.UNTRUSTED
+        ):
+            obs.incr(conn, "taint.denied")
         items.append(item)
     return items
 
@@ -1643,7 +1981,7 @@ def propose_plan(
     trace_id = source.trace_id()
     run_meta = otel.begin_run(conn, trace_id)
     run_trace = otel.trace_from_meta(run_meta, run_id)
-    decisions = _decisions(conn, normalized, taint, trace=run_trace)
+    decisions = _decisions(conn, normalized, taint, trace=run_trace, count_taint=True, run_id=run_id)
     aggregate = _aggregate(decisions)
     # #373: the approval row must say what the join decided, not what the caller
     # declared. `decisions` already carries the per-step join; collapse it once.
@@ -1817,6 +2155,113 @@ def propose(
         taint=taint,
         on_progress=on_progress,
     )
+
+
+def propose_tool_call(
+    conn: sqlite3.Connection,
+    home: Path,
+    call: Any,
+    *,
+    model: str,
+    allowlist: Any,
+    intent: Optional[str] = None,
+    taint: str = "untrusted",
+) -> Dict[str, Any]:
+    """Record model-returned tool calls and propose at most the first (#661).
+
+    One provider reply may contain several parsed calls.  Every call gets one
+    ``model_tool_calls`` row in provider order; calls after the first are
+    recorded as ``ignored`` and never reach policy.  The first call is routed
+    only through :func:`propose`, so approval and execution stay inside the
+    runtime.  Model output is untrusted by default.  ``proposed`` is written
+    only between row insert and :func:`propose`; a normal return never leaves
+    it behind.
+    """
+    from . import tools as tool_registry
+
+    if isinstance(call, dict):
+        calls = [call]
+    elif isinstance(call, (list, tuple)):
+        calls = list(call)
+    else:
+        calls = []
+    allowed = set()
+    if isinstance(allowlist, (list, tuple)):
+        allowed = {name for name in allowlist if isinstance(name, str)}
+
+    entries: List[Dict[str, Any]] = []
+    first_arguments: Any = None
+    extra = 0
+    for index, item in enumerate(calls):
+        parsed = item if isinstance(item, dict) else {}
+        raw_name = parsed.get("name")
+        name = raw_name if isinstance(raw_name, str) else ""
+        arguments = parsed.get("arguments")
+        if isinstance(arguments, dict):
+            args_hash = hashlib.sha256(
+                canonical(arguments).encode("utf-8")
+            ).hexdigest()
+        else:
+            args_hash = hashlib.sha256(
+                canonical(str(arguments)).encode("utf-8")
+            ).hexdigest()
+        call_id = uuid4().hex
+        created_at = utc_now()
+        if index == 0:
+            first_arguments = arguments
+            if name not in allowed or name not in tool_registry.TOOLS:
+                status = "refused"
+            elif not isinstance(arguments, dict):
+                status = "malformed"
+            else:
+                status = "proposed"
+        else:
+            status = "ignored"
+            extra += 1
+        conn.execute(
+            "INSERT INTO model_tool_calls("
+            "id, run_id, model, tool, args_hash, status, created_at"
+            ") VALUES(?, ?, ?, ?, ?, ?, ?)",
+            (call_id, None, str(model), name, args_hash, status, created_at),
+        )
+        entries.append({
+            "id": call_id,
+            "run_id": None,
+            "model": str(model),
+            "tool": name,
+            "args_hash": args_hash,
+            "status": status,
+            "created_at": created_at,
+        })
+    conn.commit()
+
+    if entries and entries[0]["status"] == "refused":
+        obs.incr(conn, "model.tool_denials")
+    elif entries and entries[0]["status"] == "malformed":
+        obs.incr(conn, "model.tool_call_malformed")
+    if extra:
+        obs.incr(conn, "model.tool_call_ignored", extra)
+
+    run: Optional[Dict[str, Any]] = None
+    if entries and entries[0]["status"] == "proposed":
+        first = entries[0]
+        run = propose(
+            conn,
+            home,
+            first["tool"],
+            first_arguments,
+            intent=intent or "model tool call: {}".format(first["tool"]),
+            taint=taint,
+        )
+        first["run_id"] = run["id"]
+        first["status"] = run["state"]
+        conn.execute(
+            "UPDATE model_tool_calls SET run_id = ?, status = ? WHERE id = ?",
+            (run["id"], run["state"], first["id"]),
+        )
+        conn.commit()
+        obs.incr(conn, "model.tool_calls")
+    return {"run": run, "calls": entries}
 
 
 def get_run(conn: sqlite3.Connection, run_id: str) -> Dict[str, Any]:
@@ -1993,6 +2438,7 @@ def approve(
         run.get("taint") or "trusted",
         consult_consent=False,
         trace=otel.trace_for_run(conn, run_id),
+        run_id=run_id,
     )
     denied = next((item for item in rechecked if item["decision"] == "deny"), None)
     if denied is not None:
@@ -3836,6 +4282,67 @@ def _execute_step(
         payload["taint_sources"] = taint_store.source_ids(step_sources)
         if step_missing:
             payload["taint_missing"] = step_missing
+        if step_sources or step_missing or step_taint != taint_store.TRUSTED:
+            payload["taint_chain"] = _taint_chain(step_sources)
+        # #53 S2: the final successful execution records its result once, after
+        # any failed or retried attempt, before the step is marked done.  A
+        # write failure is fatal so the step cannot run as trusted.
+        if spec.returns_untrusted:
+            entity_type = taint_store.RESULT_ENTITY_TYPES.get(step["tool"])
+            if entity_type is None:
+                raise RuntimeError(
+                    "tool {} returns untrusted without a result entity type".format(
+                        step["tool"]
+                    )
+                )
+            try:
+                taint_store.record(
+                    conn,
+                    entity_type,
+                    step_key,
+                    taint_store.UNTRUSTED,
+                    source_event_id=step_key,
+                )
+                conn.commit()
+            except sqlite3.Error as exc:
+                append_step(
+                    conn,
+                    run["id"],
+                    "execution_failed" if single else "step.failed",
+                    {
+                        "step_id": step["id"],
+                        "tool": step["tool"],
+                        "attempt": attempt,
+                        "error": str(exc),
+                        "error_type": type(exc).__name__,
+                        "error_class": breakers.NON_RETRYABLE,
+                    },
+                    fencing_token=fencing_token,
+                )
+                obs.incr(conn, "steps.failed")
+                raise
+            payload["result_id"] = step_key
+        final_untrusted = step_taint == taint_store.UNTRUSTED or bool(step_missing)
+        obs.incr(
+            conn,
+            "taint.steps.untrusted" if final_untrusted else "taint.steps.trusted",
+        )
+        if final_untrusted and (step_sources or step_missing):
+            obs.audit(
+                conn,
+                "taint.propagated",
+                actor="agent",
+                target=step_key,
+                detail={
+                    "tool": step["tool"],
+                    "effective_taint": taint_store.UNTRUSTED,
+                    "sources": [
+                        _redact_text(entry) or ""
+                        for entry in taint_store.source_ids(step_sources)
+                    ],
+                    "missing": len(step_missing),
+                },
+            )
         if sandbox_record is not None:
             # Only a step that really ran through a plan carries the block.
             payload["effective_sandbox"] = sandbox_record

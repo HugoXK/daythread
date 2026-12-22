@@ -3015,6 +3015,123 @@ def _migrate_v56(conn: sqlite3.Connection) -> None:
     conn.execute("ALTER TABLE budgets_v56 RENAME TO budgets")
 
 
+def _migrate_v57(conn: sqlite3.Connection) -> None:
+    # #630: local-time quiet windows and travel periods stored with UTC
+    # instants; additive only, so a revert needs a restored copy.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS quiet_windows (
+            id        TEXT PRIMARY KEY,
+            start_utc TEXT NOT NULL,
+            end_utc   TEXT NOT NULL,
+            timezone  TEXT NOT NULL,
+            reason    TEXT NOT NULL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS travel_periods (
+            id         TEXT PRIMARY KEY,
+            start_date TEXT NOT NULL,
+            end_date   TEXT NOT NULL,
+            timezone   TEXT NOT NULL
+        )
+        """
+    )
+
+
+def _migrate_v58(conn: sqlite3.Connection) -> None:
+    # #631: per-UTC-day emergency urgency lane interrupt counter.  Additive
+    # only, so a revert needs a restored copy.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS emergency_interrupts (
+            date TEXT PRIMARY KEY,
+            sent INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+
+
+def _migrate_v59(conn: sqlite3.Connection) -> None:
+    # #653: the capabilities a local runtime reports for one model.  The
+    # store is a cache of the last probe, never a substitute for warming the
+    # model; the gateway refuses a prompt it cannot satisfy.
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS model_capabilities (
+            model      TEXT PRIMARY KEY,
+            caps_json  TEXT NOT NULL,
+            checked_at TEXT NOT NULL
+        )
+        """
+    )
+
+
+def _migrate_v60(conn: sqlite3.Connection) -> None:
+    # #680: backend-reported sandbox denials.  Additive table only; an older
+    # binary cannot read it, so a revert needs a restored copy.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS sandbox_violations (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            run_id     TEXT NOT NULL,
+            step_id    TEXT NOT NULL,
+            kind       TEXT NOT NULL,
+            detail     TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sandbox_violations_run_step
+            ON sandbox_violations(run_id, step_id);
+        """,
+    )
+
+
+def _migrate_v61(conn: sqlite3.Connection) -> None:
+    # #663: persisted context manifests (#93-B).  Additive table only; an older
+    # binary cannot read it, so a revert needs a restored copy.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS context_manifests (
+            id            TEXT PRIMARY KEY,
+            run_id        TEXT,
+            model         TEXT NOT NULL,
+            token_budget  INTEGER NOT NULL,
+            sections_json TEXT NOT NULL,
+            dropped_json  TEXT NOT NULL,
+            context_hash  TEXT NOT NULL,
+            created_at    TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_context_manifests_hash
+            ON context_manifests(context_hash);
+        """,
+    )
+
+
+def _migrate_v62(conn: sqlite3.Connection) -> None:
+    # #661: model tool-call routing records (#92-B).  Additive table only; an
+    # older binary cannot read it, so a revert needs a restored copy.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS model_tool_calls (
+            id         TEXT PRIMARY KEY,
+            run_id     TEXT,
+            model      TEXT NOT NULL,
+            tool       TEXT NOT NULL,
+            args_hash  TEXT NOT NULL,
+            status     TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_model_tool_calls_run
+            ON model_tool_calls(run_id);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3243,6 +3360,54 @@ MIGRATIONS: Tuple[Migration, ...] = (
         56,
         "per-channel interrupt budgets",
         _migrate_v56,
+        destructive=True,
+    ),
+    # v57: local-time quiet windows and travel periods (#630).  Additive only;
+    # a revert needs a restored copy.
+    Migration(
+        57,
+        "quiet windows and travel periods",
+        _migrate_v57,
+        destructive=True,
+    ),
+    # v58: per-UTC-day emergency urgency lane interrupt counter (#631).
+    # Additive only; a revert needs a restored copy.
+    Migration(
+        58,
+        "emergency urgency lane interrupt counter",
+        _migrate_v58,
+        destructive=True,
+    ),
+    # v59: per-model local runtime capabilities (#653).  Additive table; an
+    # older binary cannot read it, so a revert needs a restored copy.
+    Migration(
+        59,
+        "model capabilities",
+        _migrate_v59,
+        destructive=True,
+    ),
+    # v60: sandbox backend denials (#680).  Additive table; an older binary
+    # cannot read it, so a revert needs a restored copy.
+    Migration(
+        60,
+        "sandbox violations",
+        _migrate_v60,
+        destructive=True,
+    ),
+    # v61: persisted context manifests (#663, #93-B).  Additive table; an older
+    # binary cannot read it, so a revert needs a restored copy.
+    Migration(
+        61,
+        "context manifests",
+        _migrate_v61,
+        destructive=True,
+    ),
+    # v62: model tool-call records and run index (#661, #92-B).  Additive table;
+    # an older binary cannot read it, so a revert needs a restored copy.
+    Migration(
+        62,
+        "model tool calls",
+        _migrate_v62,
         destructive=True,
     ),
 )

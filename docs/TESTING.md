@@ -100,6 +100,25 @@ Add a generator function to the family module, take the `rng` that
 implementation. Keep the module offline: `tempfile` homes and
 `/tmp`-backed databases only, never the real `~/.daythread`.
 
+## Evaluation workflows in CI
+
+`.github/workflows/proactivity-eval.yml` is an advisory workflow (not a required
+context). `pull_request` (`opened`, `synchronize`, `reopened`, `ready_for_review`)
+runs the 2-week CI stream with `MODE=ci` and
+`STREAM=bench/streams/proactivity/stream-ci.json`; the daily `41 4 * * *` UTC
+schedule and `workflow_dispatch` run the 8-week stream with `MODE=nightly` and
+`STREAM=bench/streams/proactivity/stream-8weeks.json`.
+
+```sh
+PYTHONPATH=. python3 scripts/evaluate_proactivity_quality.py --stream "$STREAM" --strategy both --seed 0 --json > "$RUNNER_TEMP/proactivity-eval-${MODE}.json"
+```
+
+Exit codes: `0` passed, `1` gate/non-determinism/metric error, `2` invalid stream
+or thresholds. The JSON report is not committed; it is uploaded as artifact
+`proactivity-eval-report` from `${{ runner.temp }}/proactivity-eval-*.json`
+(`if: always()`, missing files fail the upload) and retained 14 days. See
+[docs/BENCH.md](BENCH.md).
+
 ## Not in this slice
 
 Mutation testing and any workflow change are deferred to `125b`: a mutation

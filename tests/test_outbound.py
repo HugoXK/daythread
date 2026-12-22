@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 
-from daythread import cli, net, outbound
+from daythread import cli, net, outbound, policy_store, runtime
 from daythread.db import connect, init_db, set_setting
 
 
@@ -136,6 +136,154 @@ class OutboundTest(unittest.TestCase):
             outbound.check(self.conn)
         with self.assertRaises(ValueError):
             outbound.check(self.conn, to="bob@example.com", repo="HugoXK/daythread")
+
+    def _policy_item(self, run):
+        step = next(item for item in run["steps"] if item["kind"] == "policy")
+        return step["payload"]["decisions"][0]
+
+    def test_mcp_recipient_arguments_are_extracted(self):
+        # The recipient key is read from the payload the tool executes: a
+        # nested dict, a JSON-encoded dict, or the flat no-`arguments` shape.
+        for args in (
+            {"server": "mail", "tool": "send",
+             "arguments": {"to": "bob@example.com"}},
+            {"server": "mail", "tool": "send",
+             "arguments": json.dumps({"to": "bob@example.com"})},
+            {"to": "bob@example.com"},
+        ):
+            self.assertEqual(
+                outbound.extract_target("mcp.call", args),
+                {"kind": "recipient", "value": "bob@example.com"},
+            )
+            self.assertTrue(outbound.declared_target("mcp.call", args))
+
+        for key in ("to", "cc", "bcc", "recipient"):
+            self.assertEqual(
+                outbound.extract_target(
+                    "mcp.call", {"arguments": {key: "  bob@example.com  "}}
+                ),
+                {"kind": "recipient", "value": "bob@example.com"},
+            )
+
+        # A recipient wins over url and repo when both are present.
+        self.assertEqual(
+            outbound.extract_target(
+                "mcp.call",
+                {"arguments": {
+                    "to": "bob@example.com",
+                    "url": "https://api.example.com/x",
+                    "repo": "HugoXK/daythread",
+                }},
+            ),
+            {"kind": "recipient", "value": "bob@example.com"},
+        )
+
+        # The first present key decides: a present but unusable recipient does
+        # not fall through to another recipient key, url, or repo.
+        for args in (
+            {"arguments": {"to": None, "cc": "bob@example.com"}},
+            {"arguments": {"to": 123, "cc": "bob@example.com"}},
+            {"arguments": {"to": "   ", "cc": "bob@example.com"}},
+            {"arguments": {"to": "2026-12-20", "cc": "bob@example.com"}},
+            {"arguments": {
+                "to": "not-an-email", "url": "https://api.example.com/x"
+            }},
+        ):
+            self.assertIsNone(outbound.extract_target("mcp.call", args))
+            self.assertTrue(outbound.declared_target("mcp.call", args))
+
+        # A top-level `to` beside a nested `arguments` dict is not the target,
+        # for either extraction or the declared-target gate.
+        shape = {"to": "top@example.com", "arguments": {"body": "hello"}}
+        self.assertIsNone(outbound.extract_target("mcp.call", shape))
+        self.assertFalse(outbound.declared_target("mcp.call", shape))
+
+        self.assertEqual(
+            outbound.extract_target(
+                "mcp.call",
+                {"to": "top@example.com", "arguments": {"cc": "bob@example.com"}},
+            ),
+            {"kind": "recipient", "value": "bob@example.com"},
+        )
+
+        # Without a recipient key, url/repo extraction and declared_target are
+        # the existing behaviour; unparsable arguments still declare a target.
+        self.assertEqual(
+            outbound.extract_target(
+                "mcp.call", {"arguments": {"url": "https://api.example.com/x"}}
+            ),
+            {"kind": "url", "value": "https://api.example.com/x"},
+        )
+        self.assertEqual(
+            outbound.extract_target(
+                "mcp.call", {"arguments": {"repo": "HugoXK/daythread"}}
+            ),
+            {"kind": "repo", "value": "HugoXK/daythread"},
+        )
+        self.assertIsNone(outbound.extract_target("mcp.call", {"arguments": "{"}))
+        self.assertTrue(outbound.declared_target("mcp.call", {"arguments": "{"}))
+
+    def test_mcp_recipient_gate_asks_and_denies(self):
+        set_setting(self.conn, "policy.external", "allow")
+        set_setting(self.conn, "dlp.mode", "redact_preview")
+        set_setting(self.conn, outbound.ALLOW_DOMAINS, "corp.example,*.corp.example")
+        set_setting(self.conn, outbound.DENY_DOMAINS, "bad.example,*.bad.example")
+        self.conn.commit()
+        policy_store.clear_cache()
+
+        def propose(arguments):
+            run = runtime.propose(
+                self.conn,
+                self.home,
+                "mcp.call",
+                {"server": "mail", "tool": "send", "arguments": arguments},
+                taint="trusted",
+            )
+            return run, self._policy_item(run)
+
+        run, item = propose({"to": "attacker@evil.example"})
+        self.assertEqual(run["decision"], "ask")
+        self.assertEqual(run["state"], "pending_approval")
+        self.assertEqual(item["outbound"]["kind"], "recipient")
+        self.assertEqual(item["outbound"]["decision"], "ask")
+        self.assertEqual(item["outbound"]["reason"], "no allowlist entry")
+        self.assertEqual(item["reason"], "outbound ask: no allowlist entry")
+
+        run, item = propose({"to": "attacker@bad.example"})
+        self.assertEqual(run["decision"], "deny")
+        self.assertEqual(run["state"], "denied")
+        self.assertEqual(item["outbound"]["kind"], "recipient")
+        self.assertEqual(item["outbound"]["decision"], "deny")
+        self.assertEqual(item["outbound"]["reason"], "deny-list")
+        self.assertEqual(item["reason"], "outbound deny: deny-list")
+
+        # The outbound decision is allow; execution then fails for want of
+        # an MCP server, so only the gate's decision is pinned here.
+        run, item = propose({"to": "bob@corp.example"})
+        self.assertEqual(run["decision"], "allow")
+        self.assertEqual(run["state"], "failed")
+        self.assertEqual(item["outbound"]["kind"], "recipient")
+        self.assertEqual(item["outbound"]["decision"], "allow")
+        self.assertEqual(item["outbound"]["reason"], "allowlist")
+
+        run, item = propose({"to": "2026-12-20"})
+        self.assertEqual(run["decision"], "ask")
+        self.assertEqual(run["state"], "pending_approval")
+        self.assertIsNone(item["outbound"]["kind"])
+        self.assertEqual(item["outbound"]["decision"], "ask")
+        self.assertEqual(item["outbound"]["reason"], "unparsable target")
+        self.assertEqual(item["reason"], "outbound ask: unparsable target")
+
+        run, item = propose({
+            "to": "attacker@evil.example",
+            "url": "https://docs.corp.example/x",
+        })
+        self.assertEqual(run["decision"], "ask")
+        self.assertEqual(run["state"], "pending_approval")
+        self.assertEqual(item["outbound"]["kind"], "recipient")
+        self.assertEqual(item["outbound"]["value"], "attacker@evil.example")
+        self.assertEqual(item["outbound"]["decision"], "ask")
+        self.assertEqual(item["outbound"]["reason"], "no allowlist entry")
 
 
 if __name__ == "__main__":

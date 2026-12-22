@@ -1,0 +1,42 @@
+name: proactivity-eval
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  schedule:
+    - cron: "41 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: proactivity-eval-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  proactivity-eval:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065  # v5
+        with:
+          python-version: "3.12"
+      - env:
+          MODE: ${{ github.event_name == 'pull_request' && 'ci' || 'nightly' }}
+          STREAM: ${{ github.event_name == 'pull_request' && 'bench/streams/proactivity/stream-ci.json' || 'bench/streams/proactivity/stream-8weeks.json' }}
+        run: |
+          PYTHONPATH=. python3 scripts/evaluate_proactivity_quality.py --stream "$STREAM" --strategy both --seed 0 --json > "$RUNNER_TEMP/proactivity-eval-${MODE}.json"
+      - name: Annotate proactivity eval
+        if: always()
+        env:
+          MODE: ${{ github.event_name == 'pull_request' && 'ci' || 'nightly' }}
+        run: python3 scripts/eval_annotate.py --kind proactivity-quality --report "$RUNNER_TEMP/proactivity-eval-${MODE}.json"
+      - if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
+        with:
+          name: proactivity-eval-report
+          path: ${{ runner.temp }}/proactivity-eval-*.json
+          if-no-files-found: error
+          retention-days: 14

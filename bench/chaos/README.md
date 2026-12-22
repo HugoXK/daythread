@@ -113,3 +113,25 @@ pull-request `edited` event does not rerun the suite. Reproduce locally:
 DAYTHREAD_CHAOS=1 python3 -m tests.chaos.harness --suite pr-subset --report /tmp/recovery-report-pr-subset.json
 python3 -m tests.chaos.harness --verify-report /tmp/recovery-report-pr-subset.json
 ```
+
+### Step summary and annotations
+
+After the upload, the `Write recovery summary` step runs with `if: always()`
+and appends a Markdown table (`## Chaos recovery report: <mode>`) to
+`$GITHUB_STEP_SUMMARY` through `python3 -m tests.chaos.summary --report <path>
+--summary <path>`. Non-pass rows print annotations in report order: `fail` and
+`error` produce `::error`, `unsupported` and `quarantined` produce `::warning`,
+and `pass` rows print none. The command returns `0` for a valid report
+regardless of row results and `2` for a missing/invalid report or unwritable
+summary. The suite exit code remains the gate and the summary step never masks
+it; the report stays under `$RUNNER_TEMP` and is not committed.
+
+### Metrics export (opt-in)
+
+`--metrics PATH` writes aggregate `chaos.*` metrics in `daythread.eval.metrics.v1` before the summary is appended:
+
+```sh
+python3 -m tests.chaos.summary --report /tmp/recovery-report.json --summary /tmp/summary.md --metrics /tmp/chaos-metrics.json
+```
+
+The document has `format: "daythread.eval.metrics.v1"`, `source: "chaos"`, and exactly nine `chaos.*` names: scenario totals for pass/fail/error/unsupported/quarantined plus total, `chaos.non_pass.total` (total minus pass), `chaos.recovery_ms.max`, and `chaos.recovery_ms.mean` (rounded to 3 places). Without `--metrics`, stdout, the summary append and the exit code are unchanged. An invalid report returns `2` with `report error:` and writes no metrics file or summary; an unwritable metrics path returns `2` with `metrics error:` and leaves the summary unchanged.

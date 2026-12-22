@@ -686,7 +686,8 @@ class VerifyStepTest(unittest.TestCase):
 
 
 class ProvenanceJobTest(unittest.TestCase):
-    """AC1: the generator job is pinned, least-privilege, and feeds publish."""
+    """AC1: the generator job is pinned, its grant satisfies GitHub's static
+    validation of the reusable call, and it feeds publish."""
 
     def test_generator_job_calls_the_pinned_generic_workflow(self):
         job = job_named(PROVENANCE)
@@ -705,18 +706,45 @@ class ProvenanceJobTest(unittest.TestCase):
             with_.get("base64-subjects"), "${{ needs.build.outputs.subjects }}"
         )
 
-    def test_generator_job_has_oidc_read_permissions_and_no_contents_write(self):
+    def test_generator_compiles_the_builder_from_the_pinned_sha(self):
+        # The prebuilt-builder path accepts only a tag ref and rejects the
+        # 40-hex pin with exit 2 (release run 50808117605, #797). Compiling from
+        # source at the same pinned ref is what the SHA pin requires.
+        with_ = job_named(PROVENANCE).get("with") or {}
+        self.assertIs(with_.get("compile-generator"), True)
+
+    def test_generator_job_grants_what_the_reusable_call_is_validated_against(self):
         permissions = job_named(PROVENANCE).get("permissions") or {}
         self.assertEqual(permissions.get("id-token"), "write")
         self.assertEqual(permissions.get("actions"), "read")
-        self.assertEqual(permissions.get("contents"), "read")
-        self.assertNotEqual(permissions.get("contents"), "write")
+        # GitHub validates a reusable call against every nested job's declared
+        # permissions, not the subset an input-gated `if:` would run: the
+        # generator's `upload-assets` job requests `contents: write` even while
+        # `upload-assets: false` leaves it skipped, so a read-only grant fails
+        # the whole workflow at startup ("The nested job 'upload-assets' is
+        # requesting 'contents: write', but is only allowed 'contents: read'",
+        # v0.26.0 run 50774580505). The grant carries the scope; the input
+        # below keeps the job from ever exercising it.
+        self.assertEqual(permissions.get("contents"), "write")
+        with_ = job_named(PROVENANCE).get("with") or {}
+        self.assertIs(with_.get("upload-assets"), False)
 
-    def test_only_publish_may_write_contents(self):
+    def test_contents_write_is_confined_to_publish_and_the_generator_call(self):
+        # `publish` is the only job whose own steps write a Release.
+        # `provenance` holds `contents: write` solely to satisfy the static
+        # validation of the reusable generator call: the generator's
+        # `upload-assets` job requests the scope even though `upload-assets:
+        # false` leaves that job skipped, so a narrower grant fails the whole
+        # workflow at startup. That input stays false (asserted above), so no
+        # generator step writes; every other job stays read-only.
         for name, job in jobs().items():
             permissions = (job or {}).get("permissions") or {}
-            if name == PUBLISH:
-                self.assertEqual(permissions.get("contents"), "write")
+            if name in (PUBLISH, PROVENANCE):
+                self.assertEqual(
+                    permissions.get("contents"),
+                    "write",
+                    "%s must hold contents: write" % name,
+                )
             else:
                 self.assertNotEqual(
                     permissions.get("contents"), "write", "%s has contents: write" % name

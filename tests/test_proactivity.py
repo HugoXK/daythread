@@ -112,6 +112,371 @@ class ProactivityTest(unittest.TestCase):
         self.assertEqual(result["budget"]["sent"], 0)
 
 
+class QuietWindowsTest(unittest.TestCase):
+    """#630: local-time quiet windows and travel periods, stored as UTC."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.conn = connect(Path(self.tmp.name) / "db.sqlite")
+        init_db(self.conn)
+        set_setting(self.conn, "proactivity.quiet_start", "22")
+        set_setting(self.conn, "proactivity.quiet_end", "7")
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _utc(self, *parts):
+        return datetime(*parts, tzinfo=timezone.utc)
+
+    def _disable_legacy_rule(self):
+        set_setting(self.conn, "proactivity.quiet_start", "0")
+        set_setting(self.conn, "proactivity.quiet_end", "0")
+
+    def test_quiet_window_local_to_utc_and_evaluated_by_instant(self):
+        self._disable_legacy_rule()
+        item = proactivity.add_quiet_window(
+            self.conn,
+            "2026-01-05T22:00:00",
+            "2026-01-06T07:00:00",
+            "America/New_York",
+            "sleep",
+        )
+        self.assertEqual(item["start_utc"], "2026-01-06T03:00:00Z")
+        self.assertEqual(item["end_utc"], "2026-01-06T12:00:00Z")
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 3, 30)))
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 12, 30)))
+        listed = proactivity.list_quiet_windows(self.conn)
+        self.assertEqual([row["id"] for row in listed], [item["id"]])
+        desk = proactivity.add_quiet_window(
+            self.conn,
+            "2026-01-06T08:00:00",
+            "2026-01-06T10:00:00",
+            "America/New_York",
+            "desk",
+        )
+        self.assertEqual(desk["start_utc"], "2026-01-06T13:00:00Z")
+        self.assertEqual(desk["end_utc"], "2026-01-06T15:00:00Z")
+        # Membership is by UTC instant, not by the caller's zone.
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 14, 0)))
+        set_setting(self.conn, "proactivity.timezone", "Europe/Berlin")
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 14, 0)))
+        self.assertEqual(
+            [row["id"] for row in proactivity.list_quiet_windows(self.conn)],
+            [item["id"], desk["id"]],
+        )
+
+    def test_dst_spring_forward_no_skip_or_double_fire(self):
+        self._disable_legacy_rule()
+        item = proactivity.add_quiet_window(
+            self.conn,
+            "2026-03-07T22:00:00",
+            "2026-03-08T07:00:00",
+            "America/New_York",
+            "sleep",
+        )
+        self.assertEqual(item["start_utc"], "2026-03-08T03:00:00Z")
+        self.assertEqual(item["end_utc"], "2026-03-08T11:00:00Z")
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 3, 8, 10, 59)))
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 3, 8, 11, 0)))
+        with self.assertRaises(ValidationError) as ctx:
+            proactivity.add_quiet_window(
+                self.conn,
+                "2026-03-08T02:30:00",
+                "2026-03-08T04:00:00",
+                "America/New_York",
+                "gap",
+            )
+        self.assertIn("2026-03-08T02:30:00", str(ctx.exception))
+        # Fall back: the ambiguous 01:30 wall time resolves to fold=0 (EDT).
+        fold = proactivity.add_quiet_window(
+            self.conn,
+            "2026-11-01T01:30:00",
+            "2026-11-01T02:30:00",
+            "America/New_York",
+            "ambiguous",
+        )
+        self.assertEqual(fold["start_utc"], "2026-11-01T05:30:00Z")
+        fall = proactivity.add_quiet_window(
+            self.conn,
+            "2026-10-31T22:00:00",
+            "2026-11-01T07:00:00",
+            "America/New_York",
+            "fall",
+        )
+        self.assertEqual(fall["start_utc"], "2026-11-01T02:00:00Z")
+        self.assertEqual(fall["end_utc"], "2026-11-01T12:00:00Z")
+        start = self._utc(2026, 11, 1, 2, 0)
+        quiet = sum(
+            1
+            for minute in range(10 * 60)
+            if proactivity._is_quiet(self.conn, start + timedelta(minutes=minute))
+        )
+        self.assertEqual(quiet, 600)
+        self.assertFalse(
+            proactivity._is_quiet(self.conn, start - timedelta(minutes=1))
+        )
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 11, 1, 12, 0)))
+
+    def test_travel_period_uses_local_zone_within_dates(self):
+        item = proactivity.add_travel_period(
+            self.conn, "2026-01-10", "2026-01-12", "Europe/Berlin"
+        )
+        self.assertEqual(item["timezone"], "Europe/Berlin")
+        self.assertEqual(
+            [row["id"] for row in proactivity.list_travel_periods(self.conn)],
+            [item["id"]],
+        )
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 10, 21, 30)))
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 9, 21, 30)))
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 13, 21, 30)))
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 12, 21, 30)))
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 12, 20, 30)))
+        # The most recently started overlapping row wins.
+        proactivity.add_travel_period(
+            self.conn, "2026-01-11", "2026-01-12", "America/New_York"
+        )
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 12, 21, 30)))
+        # Equal start dates break ties by insertion order: the later row wins.
+        proactivity.add_travel_period(
+            self.conn, "2026-01-11", "2026-01-12", "Europe/Berlin"
+        )
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 12, 21, 30)))
+
+    def test_quiet_window_validation_names_value(self):
+        cases = [
+            (("2026-01-05T22:00:00", "2026-01-06T07:00:00", "Mars/Phobos", "sleep"), "Mars/Phobos"),
+            (("2026-01-05T22:00:00", "2026-01-05T22:00:00", "UTC", "sleep"), "2026-01-05T22:00:00"),
+            (("2026-01-05T22:00:00", "2026-01-06T07:00:00", "UTC", ""), "''"),
+            (("not-a-date", "2026-01-06T07:00:00", "UTC", "sleep"), "not-a-date"),
+        ]
+        for args, needle in cases:
+            with self.assertRaises(ValidationError) as ctx:
+                proactivity.add_quiet_window(self.conn, *args)
+            self.assertIn(needle, str(ctx.exception))
+        for args, needle in [
+            (("2026-01-10", "2026-01-12", "Mars/Phobos"), "Mars/Phobos"),
+            (("2026-01-10", "2026-01-09", "UTC"), "2026-01-09"),
+            (("10/01/2026", "2026-01-12", "UTC"), "10/01/2026"),
+        ]:
+            with self.assertRaises(ValidationError) as ctx:
+                proactivity.add_travel_period(self.conn, *args)
+            self.assertIn(needle, str(ctx.exception))
+        set_setting(self.conn, "proactivity.timezone", "Not/AZone")
+        with self.assertRaises(ValidationError) as ctx:
+            proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 12, 0))
+        message = str(ctx.exception)
+        self.assertIn("proactivity.timezone", message)
+        self.assertIn("Not/AZone", message)
+        with self.assertRaises(ValidationError) as ctx:
+            proactivity.add_quiet_window(
+                self.conn,
+                "2026-01-05T22:00:00",
+                "2026-01-06T07:00:00",
+                None,
+                "sleep",
+            )
+        self.assertIn("None", str(ctx.exception))
+        with self.assertRaises(ValidationError):
+            proactivity.add_quiet_window(
+                self.conn,
+                "2026-01-05T22:00:00",
+                "2026-01-06T07:00:00",
+                "UTC",
+                "x" * 501,
+            )
+
+    def test_local_timezone_setting_without_windows_or_travel(self):
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 12, 0)))
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 3, 0)))
+        set_setting(self.conn, "proactivity.timezone", "Europe/Berlin")
+        self.assertTrue(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 21, 30)))
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 20, 30)))
+        # The legacy rule keeps start == end -> never quiet.
+        set_setting(self.conn, "proactivity.quiet_start", "22")
+        set_setting(self.conn, "proactivity.quiet_end", "22")
+        self.assertFalse(proactivity._is_quiet(self.conn, self._utc(2026, 1, 6, 21, 30)))
+
+
+class EmergencyLaneTest(unittest.TestCase):
+    """#631: urgency lanes, allowlisted emergency bypass, and the hard cap."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "db.sqlite")
+        init_db(self.conn)
+        self.night = datetime(2026, 11, 26, 23, 0, tzinfo=timezone.utc)
+        self.next_night = self.night + timedelta(days=1)
+
+    def tearDown(self):
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+        self.tmp.cleanup()
+
+    def _cand(self, cid, kind="approval", score=0.9):
+        _candidate(self.conn, cid, kind, cid, "new", self.night.isoformat(), score=score)
+        self.conn.commit()
+
+    def _emergency(self, moment=None):
+        return self.conn.execute(
+            "SELECT sent FROM emergency_interrupts WHERE date = ?",
+            ((moment or self.night).date().isoformat(),),
+        ).fetchone()
+
+    def _status(self, cid):
+        return self.conn.execute(
+            "SELECT status FROM candidates WHERE id = ?", (cid,)
+        ).fetchone()["status"]
+
+    def _proactive(self, now=None, lane="emergency", deliver=True):
+        return proactivity.proactive(
+            self.conn, now=now or self.night, deliver=deliver, lane=lane
+        )
+
+    def test_emergency_bypasses_quiet_hours(self):
+        self._cand("e1")
+        result = self._proactive()
+        self.assertEqual(result["lane"], "emergency")
+        self.assertFalse(result["deferred"])
+        self.assertIsNone(result["deferred_reason"])
+        self.assertEqual([i["id"] for i in result["selected"]], ["e1"])
+        self.assertEqual(self._emergency()["sent"], 1)
+        self.assertEqual(proactivity.ensure_budget(self.conn, self.night)["sent"], 1)
+        self.assertEqual(self._status("e1"), "delivered")
+        self.conn.execute("UPDATE candidates SET status = 'new'")
+        for table in ("emergency_interrupts", "budgets", "notifications", "briefings"):
+            self.conn.execute("DELETE FROM " + table)
+        self.conn.commit()
+        normal = self._proactive(lane="normal")
+        self.assertTrue(normal["deferred"])
+        self.assertEqual(normal["deferred_reason"], "quiet")
+        self.assertEqual(normal["selected"], [])
+        self.assertEqual(normal["lane"], "normal")
+        self.assertIsNone(self._emergency())
+        self.assertEqual(proactivity.ensure_budget(self.conn, self.night)["sent"], 0)
+
+    def test_emergency_hard_cap_refuses_cap_plus_one(self):
+        set_setting(self.conn, "proactivity.emergency.max_per_day", "1")
+        self._cand("e1")
+        self.assertEqual([i["id"] for i in self._proactive()["selected"]], ["e1"])
+        self._cand("e2")
+        with self.assertRaises(ValidationError) as ctx:
+            self._proactive(now=datetime(2026, 11, 26, 12, 0, tzinfo=timezone.utc))
+        message = str(ctx.exception)
+        self.assertIn("emergency", message)
+        self.assertIn("cap", message)
+        self.assertEqual(self._emergency()["sent"], 1)
+        self.assertEqual(self._status("e2"), "new")
+        self.assertEqual(proactivity.ensure_budget(self.conn, self.night)["sent"], 1)
+        # With cap 1, two selected candidates in one call are refused whole.
+        self.conn.execute("UPDATE candidates SET status = 'new'")
+        self.conn.execute("DELETE FROM emergency_interrupts")
+        self.conn.execute("DELETE FROM budgets")
+        self._cand("e3")
+        with self.assertRaises(ValidationError):
+            self._proactive()
+        self.assertIsNone(self._emergency())
+
+    def test_emergency_cap_resets_next_utc_date(self):
+        set_setting(self.conn, "proactivity.emergency.max_per_day", "1")
+        self._cand("e1")
+        self._proactive()
+        self._cand("e2")
+        second = self._proactive(now=self.next_night)
+        self.assertEqual([i["id"] for i in second["selected"]], ["e2"])
+        self.assertEqual(self._emergency(self.night)["sent"], 1)
+        self.assertEqual(self._emergency(self.next_night)["sent"], 1)
+
+    def test_emergency_allowlist_refuses_non_allowlisted_kind(self):
+        self._cand("s1", kind="suggestion")
+        with self.assertRaises(ValidationError) as ctx:
+            self._proactive()
+        message = str(ctx.exception)
+        self.assertIn("suggestion", message)
+        self.assertIn("approval", message)
+        self.assertIsNone(self._emergency())
+        self.assertEqual(proactivity.ensure_budget(self.conn, self.night)["sent"], 0)
+        self.assertEqual(self._status("s1"), "new")
+
+    def test_emergency_allowlist_setting_is_honoured_and_validated(self):
+        set_setting(self.conn, "proactivity.emergency.allowlist", "approval,followup")
+        self._cand("f1", kind="followup")
+        result = self._proactive()
+        self.assertEqual([i["id"] for i in result["selected"]], ["f1"])
+        for raw in ("", "approval,approval", "approval,"):
+            set_setting(self.conn, "proactivity.emergency.allowlist", raw)
+            with self.assertRaises(ValidationError) as ctx:
+                self._proactive()
+            message = str(ctx.exception)
+            self.assertIn("proactivity.emergency.allowlist", message)
+            self.assertIn(repr(raw), message)
+
+    def test_emergency_respects_frozen_kill_switch(self):
+        controls.freeze(self.conn, "proactivity", "test")
+        self._cand("e1")
+        result = self._proactive()
+        self.assertTrue(result["deferred"])
+        self.assertEqual(result["deferred_reason"], "frozen")
+        self.assertEqual(result["selected"], [])
+        self.assertIsNone(self._emergency())
+        self.assertEqual(self._status("e1"), "new")
+
+    def test_emergency_cap_validation_names_key(self):
+        self._cand("e1")
+        for raw in ("one", "-1"):
+            set_setting(self.conn, "proactivity.emergency.max_per_day", raw)
+            with self.assertRaises(ValidationError) as ctx:
+                self._proactive()
+            message = str(ctx.exception)
+            self.assertIn("proactivity.emergency.max_per_day", message)
+            self.assertIn(raw, message)
+
+    def test_cli_proactive_lane_and_unknown_lane_rejected(self):
+        with mock.patch.object(proactivity, "generate_candidates",
+                               side_effect=AssertionError("touched")):
+            with self.assertRaises(ValidationError) as ctx:
+                proactivity.proactive(self.conn, lane="pager")
+        message = str(ctx.exception)
+        for word in ("pager", "normal", "high", "emergency"):
+            self.assertIn(word, message)
+        home = self.home / "lane-cli"
+        self.assertEqual(_run_cli(["--home", str(home), "init"])[0], 0)
+        conn = connect(home / "daythread.db")
+        try:
+            _candidate(conn, "c1", "approval", "CLI approval", "new",
+                       self.night.isoformat(), score=0.9)
+            set_setting(conn, "proactivity.quiet_start", "0")
+            set_setting(conn, "proactivity.quiet_end", "24")
+            conn.commit()
+        finally:
+            conn.close()
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as caught:
+            from daythread.cli import main
+
+            main(["--home", str(home), "proactive", "--lane", "pager"])
+        self.assertNotEqual(caught.exception.code, 0)
+        for word in ("normal", "high", "emergency"):
+            self.assertIn(word, err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        code, out, err = _run_cli(
+            ["--home", str(home), "--json", "proactive", "--lane", "emergency", "--deliver"]
+        )
+        self.assertEqual(code, 0, err)
+        result = json.loads(out)
+        self.assertEqual(result["lane"], "emergency")
+        self.assertEqual([i["id"] for i in result["selected"]], ["c1"])
+        code, out, err = _run_cli(["--home", str(home), "--json", "proactive", "--deliver"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out)["lane"], "normal")
+        code, out, err = _run_cli(["--home", str(home), "proactive", "--lane", "high"])
+        self.assertEqual(code, 0, err)
+        self.assertIn("lane=high", out.splitlines()[0])
+
+
 REPORT_NOW = datetime(2026, 12, 2, 12, 0, tzinfo=timezone.utc)
 WEEK_START = "2026-11-30"
 
@@ -2027,3 +2392,243 @@ class DigestTest(unittest.TestCase):
         again = json.loads(out)
         self.assertEqual((again["attempted"], again["delivered"]), (0, 0))
         self.assertEqual(runs_path.read_text(encoding="utf-8"), "x")
+
+
+class QuietTravelCliTest(unittest.TestCase):
+    """#716: manage quiet windows and travel periods through helpers and CLI."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.db_path = Path(self.tmp.name) / "db.sqlite"
+        self.conn = connect(self.db_path)
+        init_db(self.conn)
+        self.home = Path(self.tmp.name) / "cli-home"
+        code, _, err = _run_cli(["--home", str(self.home), "init"])
+        self.assertEqual(code, 0, err)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _cli(self, argv, as_json=True):
+        prefix = ["--home", str(self.home)] + (["--json"] if as_json else [])
+        return _run_cli(prefix + argv)
+
+    def _rows(self, table, path=None):
+        conn = connect(path or (self.home / "daythread.db"))
+        try:
+            return conn.execute(
+                "SELECT COUNT(*) AS n FROM {}".format(table)
+            ).fetchone()["n"]
+        finally:
+            conn.close()
+
+    def _assert_validation_error(self, argv, needle):
+        code, _, err = self._cli(argv)
+        self.assertNotEqual(code, 0, err)
+        self.assertNotIn("Traceback", err)
+        docs = []
+        for line in err.splitlines():
+            try:
+                docs.append(json.loads(line))
+            except ValueError:
+                pass
+        docs = [d for d in docs if isinstance(d, dict) and d.get("code")]
+        self.assertTrue(docs, err)
+        self.assertEqual(docs[0]["code"], "validation_error")
+        self.assertIn(needle, docs[0]["detail"])
+
+    def test_remove_quiet_window_and_missing_raises(self):
+        first = proactivity.add_quiet_window(
+            self.conn, "2026-12-20T09:00", "2026-12-20T11:00",
+            "America/New_York", "deep work",
+        )
+        second = proactivity.add_quiet_window(
+            self.conn, "2026-12-21T09:00", "2026-12-21T10:00", "UTC", "write"
+        )
+        removed = proactivity.remove_quiet_window(self.conn, first["id"])
+        self.assertEqual(removed, first)
+        self.assertEqual(
+            (removed["start_utc"], removed["end_utc"]),
+            ("2026-12-20T14:00:00Z", "2026-12-20T16:00:00Z"),
+        )
+        self.assertEqual(
+            [r["id"] for r in proactivity.list_quiet_windows(self.conn)],
+            [second["id"]],
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            proactivity.remove_quiet_window(self.conn, first["id"])
+        self.assertIn(first["id"], str(ctx.exception))
+        for bad in ("", None, "missing-id"):
+            with self.assertRaises(ValidationError) as ctx:
+                proactivity.remove_quiet_window(self.conn, bad)
+            self.assertIn(repr(bad), str(ctx.exception))
+        self.assertEqual(
+            [r["id"] for r in proactivity.list_quiet_windows(self.conn)],
+            [second["id"]],
+        )
+        self.assertEqual(self._rows("quiet_windows", self.db_path), 1)
+
+    def test_remove_travel_period_and_missing_raises(self):
+        first = proactivity.add_travel_period(
+            self.conn, "2026-12-21", "2026-12-24", "Asia/Tokyo"
+        )
+        second = proactivity.add_travel_period(
+            self.conn, "2026-12-28", "2026-12-30", "UTC"
+        )
+        removed = proactivity.remove_travel_period(self.conn, first["id"])
+        self.assertEqual(removed, first)
+        self.assertEqual(
+            [r["id"] for r in proactivity.list_travel_periods(self.conn)],
+            [second["id"]],
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            proactivity.remove_travel_period(self.conn, first["id"])
+        self.assertIn(first["id"], str(ctx.exception))
+        for bad in ("", None, "missing-id"):
+            with self.assertRaises(ValidationError) as ctx:
+                proactivity.remove_travel_period(self.conn, bad)
+            self.assertIn(repr(bad), str(ctx.exception))
+        self.assertEqual(
+            [r["id"] for r in proactivity.list_travel_periods(self.conn)],
+            [second["id"]],
+        )
+        self.assertEqual(self._rows("travel_periods", self.db_path), 1)
+
+    def test_cli_quiet_add_list_remove_json_roundtrip(self):
+        code, out, err = self._cli([
+            "proactive", "quiet", "add",
+            "--local-start", "2026-12-20T09:00",
+            "--local-end", "2026-12-20T11:00",
+            "--timezone", "America/New_York", "--reason", "deep work",
+        ])
+        self.assertEqual(code, 0, err)
+        created = json.loads(out)
+        self.assertEqual(
+            set(created), {"id", "start_utc", "end_utc", "timezone", "reason"}
+        )
+        self.assertTrue(created["id"])
+        self.assertEqual(
+            (created["start_utc"], created["end_utc"]),
+            ("2026-12-20T14:00:00Z", "2026-12-20T16:00:00Z"),
+        )
+        self.assertEqual(created["timezone"], "America/New_York")
+        self.assertEqual(created["reason"], "deep work")
+        code, out, err = self._cli(["proactive", "quiet", "list"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [created])
+        code, out, err = self._cli(
+            ["proactive", "quiet", "remove", "--id", created["id"]]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), created)
+        code, out, err = self._cli(["proactive", "quiet", "list"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [])
+        # Human add/list/remove print the id plus start/end/timezone/reason.
+        code, out, err = self._cli([
+            "proactive", "quiet", "add",
+            "--local-start", "2026-12-22T08:00",
+            "--local-end", "2026-12-22T09:00",
+            "--timezone", "UTC", "--reason", "focus",
+        ], as_json=False)
+        self.assertEqual(code, 0, err)
+        item_id = out.split()[0]
+        for needle in ("2026-12-22T08:00:00Z", "2026-12-22T09:00:00Z", "UTC", "focus"):
+            self.assertIn(needle, out)
+        code, out, err = self._cli(
+            ["proactive", "quiet", "list"], as_json=False
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(item_id, out)
+        self.assertIn("focus", out)
+        code, out, err = self._cli(
+            ["proactive", "quiet", "remove", "--id", item_id], as_json=False
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(item_id, out)
+
+    def test_cli_travel_add_list_remove_json_roundtrip(self):
+        code, out, err = self._cli([
+            "proactive", "travel", "add",
+            "--start-date", "2026-12-21", "--end-date", "2026-12-24",
+            "--timezone", "Asia/Tokyo",
+        ])
+        self.assertEqual(code, 0, err)
+        created = json.loads(out)
+        self.assertEqual(set(created), {"id", "start_date", "end_date", "timezone"})
+        self.assertTrue(created["id"])
+        self.assertEqual(
+            (created["start_date"], created["end_date"], created["timezone"]),
+            ("2026-12-21", "2026-12-24", "Asia/Tokyo"),
+        )
+        code, out, err = self._cli(["proactive", "travel", "list"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [created])
+        code, out, err = self._cli(
+            ["proactive", "travel", "remove", "--id", created["id"]]
+        )
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), created)
+        code, out, err = self._cli(["proactive", "travel", "list"])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(json.loads(out), [])
+        # Human add/list/remove print the id plus dates and timezone.
+        code, out, err = self._cli([
+            "proactive", "travel", "add",
+            "--start-date", "2026-12-26", "--end-date", "2026-12-27",
+            "--timezone", "UTC",
+        ], as_json=False)
+        self.assertEqual(code, 0, err)
+        item_id = out.split()[0]
+        for needle in ("2026-12-26", "2026-12-27", "UTC"):
+            self.assertIn(needle, out)
+        code, out, err = self._cli(["proactive", "travel", "list"], as_json=False)
+        self.assertEqual(code, 0, err)
+        self.assertIn(item_id, out)
+        code, out, err = self._cli(
+            ["proactive", "travel", "remove", "--id", item_id], as_json=False
+        )
+        self.assertEqual(code, 0, err)
+        self.assertIn(item_id, out)
+
+    def test_cli_quiet_invalid_fields_name_flag_and_write_no_row(self):
+        add = ["proactive", "quiet", "add"]
+        base = ["--local-start", "2026-12-20T09:00", "--local-end", "2026-12-20T11:00"]
+        cases = [
+            (add + base, "--reason"),
+            (add + ["--local-end", "2026-12-20T11:00", "--reason", "x"], "--local-start"),
+            (add + ["--local-start", "2026-12-20T09:00", "--reason", "x"], "--local-end"),
+            (["proactive", "quiet", "remove"], "--id"),
+            (["proactive", "quiet", "bogus"], "bogus"),
+            (["proactive", "quiet"], "subcommand"),
+            (add + base + ["--timezone", "Mars/Olympus", "--reason", "x"], "Mars/Olympus"),
+            (add + ["--local-start", "not-a-date", "--local-end", "2026-12-20T11:00",
+                    "--reason", "x"], "not-a-date"),
+            (add + ["--local-start", "2026-12-20T11:00", "--local-end",
+                    "2026-12-20T09:00", "--reason", "x"], "local_end"),
+            (add + base + ["--reason", ""], "--reason"),
+            (add + base + ["--reason", "   "], "--reason"),
+        ]
+        for argv, needle in cases:
+            self._assert_validation_error(argv, needle)
+        self.assertEqual(self._rows("quiet_windows"), 0)
+
+    def test_cli_travel_invalid_dates_write_no_row(self):
+        add = ["proactive", "travel", "add"]
+        cases = [
+            (add + ["--end-date", "2026-12-24"], "--start-date"),
+            (add + ["--start-date", "2026-12-21"], "--end-date"),
+            (["proactive", "travel", "remove"], "--id"),
+            (["proactive", "travel", "bogus"], "bogus"),
+            (["proactive", "travel"], "subcommand"),
+            (add + ["--start-date", "2026-12-21", "--end-date", "2026-12-24",
+                    "--timezone", "Mars/Olympus"], "Mars/Olympus"),
+            (add + ["--start-date", "2026-12-24", "--end-date", "2026-12-21",
+                    "--timezone", "UTC"], "end_date"),
+            (add + ["--start-date", "2026-13-01", "--end-date", "2026-12-24",
+                    "--timezone", "UTC"], "2026-13-01"),
+        ]
+        for argv, needle in cases:
+            self._assert_validation_error(argv, needle)
+        self.assertEqual(self._rows("travel_periods"), 0)

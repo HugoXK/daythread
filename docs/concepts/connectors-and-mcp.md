@@ -10,7 +10,9 @@ it taints the steps that read it, and outbound actions are classified by
 deny-by-default. **MCP** appears in two directions: Daythread can consume MCP
 servers as connectors, and `dt mcp serve` exposes Daythread as a stdio MCP
 server for other agents — read-only unless started with `--allow-write`, and
-proposing a write still goes through policy and approval.
+proposing a write still goes through policy and approval. Facts written
+through the MCP server are stored untrusted, and proposed plans are always
+untrusted regardless of any caller-supplied taint.
 
 See [CONNECTOR-SDK](../CONNECTOR-SDK.md), [THREAT-MODEL](../THREAT-MODEL.md)
 and [Architecture](../architecture.md) for where these boundaries sit in the

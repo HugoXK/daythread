@@ -422,6 +422,8 @@ CREATE TABLE events (
 CREATE INDEX idx_events_tenant_ts ON events(tenant_id, ts);
 ```
 
+`events` 只追加，按 `prev_hash`/`hash` 成链。新的 `fact.added` 事件在写入时即对敏感事实脱敏：当 `sensitivity` 为 `health` 或 `secret` 时，`payload.value` 存储 `[redacted: sensitivity=<sensitivity>]`（与 evidence snippet 使用同一占位符），`facts.object` 与 evidence 的既有行为不变；`normal`/`pii` 事件仍写入原值。本变更不重写、不删除也不重算任何已有 `events` 行或哈希链；历史 ledger 的扫描与脱敏由 parent #114 另行跟踪。
+
 ### 5.2 事实
 
 ```sql
@@ -582,6 +584,7 @@ POST   /v1/skills/{id}/invoke
 ### 7.3 密钥与加密
 
 - 本地：OS keychain；SQLCipher（可选）；E2EE 密钥不出设备。
+- SQLCipher（可选，`#114` slice 4 / `#636`）：默认明文；`db.encryption` 只接受 `plaintext|sqlcipher`，存 `settings` 并镜像到 `<db>.encryption` sidecar（`settings` 在被加密库内，开库前需先知道 configured）。驱动仅限两种：stdlib `sqlite3` 且 `PRAGMA cipher_version` 非空，否则 exact-pinned optional extra `sqlcipher = ["pysqlcipher3==1.2.0"]`；`dependencies = []` 不变。key 是 32 字节 home root key（OS keychain 或 `master.key`），先应用 raw-key PRAGMA 并用 `sqlite_master` 验证；无驱动/无 key/错 key/配置与库状态不符都抛 typed `DatabaseEncryptionError` fail closed，绝不退回明文。`dt db encrypt --check` 只读，返回 driver/cipher_version/configured/database/ok；key 字节不进输出、audit、metrics、settings 或错误。keyed open 发 `db.encryption_checked` audit 与 `db.encryption_state`/`db.cipher_available` metrics。保护的是静态文件，不防已解锁进程被攻陷；`dt db encrypt --to sqlcipher --backup PATH` / `--to plaintext [--backup PATH]` 显式转换并验证 schema+行数后原子替换，失败保留原库与设置，audit `db.encryption_changed`；保留 verified backup + root key，否则 SQLCipher 库不可恢复。
 - 云端：KMS 每租户 DEK；字段级加密（pii/health）；密钥轮换。
 - Token：短期、最小 scope、可撤销；refresh token 绑定设备。
 - 供应链：SLSA、SBOM、签名发布、依赖审计、锁文件。

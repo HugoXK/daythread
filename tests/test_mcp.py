@@ -113,7 +113,7 @@ class McpRegistryTest(unittest.TestCase):
         ).fetchall()
 
     def test_v52_migration_adds_pin_columns_and_history_table(self):
-        self.assertEqual(migrations.LATEST_VERSION, 56)
+        self.assertEqual(migrations.LATEST_VERSION, 62)
         columns = {
             row["name"] for row in self.conn.execute("PRAGMA table_info(mcp_servers)")
         }
@@ -869,6 +869,34 @@ class McpClientV2Test(unittest.TestCase):
         self.assertTrue(
             _child_gone(normal_pid), "normal child {} still alive".format(normal_pid)
         )
+
+    def test_cancel_during_request_write_reports_cancelled(self):
+        client = mcp.McpStdioClient(
+            [sys.executable, str(FIXTURE)], cwd=self.home, timeout=5
+        )
+        fake = mock.Mock()
+        fake.stdin = mock.Mock()
+        fake.stdout = mock.Mock()
+        fake.stderr = None
+        client.proc = fake
+        observed = []
+
+        def racing_write(inner, payload):
+            observed.append(inner.active_request_id)
+            inner.cancel(inner.last_request_id, reason="race")
+            raise McpError("MCP server closed the stream")
+
+        with mock.patch.object(
+            mcp.McpStdioClient, "_write", racing_write
+        ), mock.patch.object(mcp, "_terminate_process_group"):
+            with self.assertRaises(McpError) as exc:
+                client.request(
+                    "tools/call", {"name": "slow", "arguments": {"seconds": 30}}
+                )
+        self.assertEqual(str(exc.exception), "MCP call cancelled")
+        self.assertEqual(observed, [None])
+        self.assertIsNone(client.proc)
+        self.assertIsNone(client.active_request_id)
 
     def test_runtime_step_timeout_cancels_and_reaps(self):
         pidfile = self.home / "runtime.pid"

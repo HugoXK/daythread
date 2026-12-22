@@ -25,12 +25,20 @@ def export_subject(conn: sqlite3.Connection, subject_id: str) -> Dict[str, Any]:
     history: List[Dict[str, Any]] = []
     for fact in facts:
         history.extend(memory.history(conn, fact["id"]))
-    return {
+    payload = {
         "subject_id": subject_id,
         "exported_at": utc_now(),
         "facts": facts,
         "history": history,
     }
+    obs.audit(
+        conn,
+        "privacy.export",
+        actor="user",
+        target=subject_id,
+        detail={"facts": len(facts), "history": len(history)},
+    )
+    return payload
 
 
 def forget_subject(
@@ -49,6 +57,13 @@ def forget_subject(
         include_archived=True,
     )
     if not facts:
+        obs.audit(
+            conn,
+            "privacy.forget",
+            actor="user",
+            target=subject_id,
+            detail={"facts": 0, "history": 0, "events": 0, "hard": bool(hard)},
+        )
         return {"facts": 0, "history": 0, "events": 0}
     if not hard:
         count = 0

@@ -106,6 +106,10 @@ class ToolSpec:
     # (the legacy ``network`` flag stays in charge) and home/temp-only writes;
     # ``sandbox.wrap_plan`` turns this into the argv the run path spawns.
     sandbox_profile: SandboxProfile = DEFAULT_PROFILE
+    # #53 S2: a tool whose result crosses an external adapter (mcp, connector,
+    # model) declares that its result is untrusted; the registry check below
+    # fails at import when such a tool leaves this False.
+    returns_untrusted: bool = False
 
 
 def _det_id(seed: str, length: int = 32) -> str:
@@ -748,6 +752,32 @@ def _check_undo_contract(registry: Optional[Dict[str, ToolSpec]] = None) -> None
             )
 
 
+def _check_returns_untrusted(registry: Optional[Dict[str, ToolSpec]] = None) -> None:
+    """Fail closed when an external-result tool misdeclares result taint.
+
+    A tool whose result crosses an external adapter (``mcp``, ``connector`` or
+    ``model`` in ``recordings.TOOL_ADAPTERS``) must declare
+    ``returns_untrusted=True`` so the runtime records its result as untrusted;
+    local tools must leave it False. Runs at import beside the undo contract.
+    """
+    from . import recordings
+
+    tools = TOOLS if registry is None else registry
+    for spec in tools.values():
+        adapter = recordings.TOOL_ADAPTERS.get(spec.name)
+        external = adapter in recordings.ALWAYS_RECORDED
+        if external and not spec.returns_untrusted:
+            raise ValueError(
+                "tool {} routes its result through external adapter {} and must "
+                "declare returns_untrusted=True".format(spec.name, adapter)
+            )
+        if spec.returns_untrusted and not external:
+            raise ValueError(
+                "tool {} declares returns_untrusted=True but its result adapter "
+                "is not external".format(spec.name)
+            )
+
+
 TOOLS: Dict[str, ToolSpec] = {
     "note.write": ToolSpec("note.write", "write", "Write a UTF-8 note under notes/.", note_write, "notes.write", provides_undo=True),
     "task.create": ToolSpec("task.create", "write", "Create a local task.", task_create, "tasks.write", provides_undo=True),
@@ -794,7 +824,7 @@ TOOLS: Dict[str, ToolSpec] = {
     "memory.import": ToolSpec("memory.import", "read", "Preview a Markdown/Obsidian vault import without writing.", memory_import_preview, "memory.read"),
     "memory.lifecycle": ToolSpec("memory.lifecycle", "read", "Read lifecycle stats or one fact's decay score.", memory_lifecycle, "memory.read"),
     "memory.conflicts": ToolSpec("memory.conflicts", "read", "List open conflict clusters.", memory_conflicts, "memory.read"),
-    "brief.generate": ToolSpec("brief.generate", "read", "Generate a morning or evening brief.", brief_generate, "brief.read"),
+    "brief.generate": ToolSpec("brief.generate", "read", "Generate a morning or evening brief.", brief_generate, "brief.read", returns_untrusted=True),
     "proactivity.report": ToolSpec(
         "proactivity.report",
         "read",
@@ -809,7 +839,7 @@ TOOLS: Dict[str, ToolSpec] = {
         commitment_list,
         "commitments.read",
     ),
-    "connector.sync": ToolSpec("connector.sync", "write", "Sync a connected connector into local state.", connector_sync, "connectors.sync", isolated=True),
+    "connector.sync": ToolSpec("connector.sync", "write", "Sync a connected connector into local state.", connector_sync, "connectors.sync", isolated=True, returns_untrusted=True),
     "connector.call": ToolSpec(
         "connector.call",
         "external",
@@ -820,6 +850,7 @@ TOOLS: Dict[str, ToolSpec] = {
         isolated=True,
         irreversible=True,
         irreversible_reason=IRREVERSIBLE_TOOLS["connector.call"],
+        returns_untrusted=True,
     ),
     "mcp.call": ToolSpec(
         "mcp.call",
@@ -831,6 +862,7 @@ TOOLS: Dict[str, ToolSpec] = {
         isolated=True,
         irreversible=True,
         irreversible_reason=IRREVERSIBLE_TOOLS["mcp.call"],
+        returns_untrusted=True,
     ),
     "shell.run": ToolSpec(
         "shell.run",
@@ -847,6 +879,7 @@ TOOLS: Dict[str, ToolSpec] = {
 }
 
 _check_undo_contract()
+_check_returns_untrusted()
 
 
 def get_tool(name: str) -> ToolSpec:

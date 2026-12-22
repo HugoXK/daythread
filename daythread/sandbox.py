@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
-from . import sandbox_profile
+from . import obs, sandbox_profile
 from .db import get_setting
 from .errors import SandboxUnsupported, ValidationError
 
@@ -65,6 +65,34 @@ def backend(conn) -> str:
     return str(get_setting(conn, "sandbox.backend", "none") or "none")
 
 
+def fallback(conn) -> str:
+    """The configured fallback backend, or ``none`` when unset.
+
+    Only ``bwrap`` is accepted; an unknown value is refused before any plan
+    exists, even when the selected backend is not ``landlock``.
+    """
+    value = get_setting(conn, "sandbox.fallback", "")
+    if value in ("", "none", "off", None):
+        return "none"
+    if value == "bwrap":
+        return "bwrap"
+    raise ValidationError("unknown sandbox fallback: {}".format(value))
+
+
+def _landlock_fallback_reason(abi: int, mode: str) -> Optional[str]:
+    """Why Landlock cannot enforce the resolved network mode, or ``None``.
+
+    ABI < 1 has no Landlock at all; a declared no-egress profile needs ABI 4
+    (network rules start there).  A host where Landlock is available is never
+    a fallback candidate — the backend's own refusal propagates instead.
+    """
+    if abi < 1:
+        return "landlock ABI {} (<1)".format(abi)
+    if mode == "deny" and abi < 4:
+        return "landlock ABI {} (<4 for declared no egress)".format(abi)
+    return None
+
+
 @dataclass(frozen=True)
 class SandboxPlan:
     """The confinement one isolated step resolved to, for the ledger to keep.
@@ -80,6 +108,10 @@ class SandboxPlan:
     profile: sandbox_profile.SandboxProfile
     profile_sha256: str
     env: Optional[Tuple[Tuple[str, str], ...]] = None
+    # Set only when a configured fallback replaced the selected backend; the
+    # record below stays the six-key block for every other plan.
+    fallback_from: Optional[str] = None
+    fallback_reason: Optional[str] = None
 
     def environment(self) -> Dict[str, str]:
         """The child environment; empty means "inherit the parent's"."""
@@ -88,7 +120,7 @@ class SandboxPlan:
     def record(self) -> Dict[str, Any]:
         """The ``effective_sandbox`` block: the plan, not a claim of enforcement."""
         hosts = self.profile.network_hosts
-        return {
+        block: Dict[str, Any] = {
             "backend": self.backend,
             "profile_sha256": self.profile_sha256,
             "fs_read": len(self.profile.fs_read),
@@ -102,6 +134,10 @@ class SandboxPlan:
                 "max_processes": self.profile.max_processes,
             },
         }
+        if self.fallback_from is not None:
+            block["fallback_from"] = self.fallback_from
+            block["fallback_reason"] = self.fallback_reason
+        return block
 
 
 def _profile_sha256(selected: str, profile: sandbox_profile.SandboxProfile) -> str:
@@ -236,32 +272,43 @@ def _run_db_literals(run_db: Path, home: Path) -> List[Path]:
 
 
 def enforceability(
-    profile: sandbox_profile.SandboxProfile, backend_name: str
+    profile: sandbox_profile.SandboxProfile,
+    backend_name: str,
+    *,
+    allow_network: bool = True,
 ) -> Optional[str]:
     """Why a backend would refuse this profile, or ``None`` when it can run it.
 
     Host-independent: the same answer ``wrap_plan`` gives, without spawning or
     probing.  ``dt doctor`` prints it per declared tool so an unenforceable
     declaration is visible before the step that would fail closed.
+    ``allow_network`` mirrors ``wrap_plan``'s argument: the default ``True``
+    keeps existing callers unchanged, and ``job-object`` refuses ``False`` the
+    same way the spawn path does.
     """
     name = "none" if backend_name in ("", "none", "off") else str(backend_name)
     if name == "none":
         return None
-    if name not in ("sandbox-exec", "docker", "bwrap", "landlock"):
+    if name not in ("sandbox-exec", "docker", "bwrap", "landlock", "job-object"):
         return "unknown sandbox backend: {}".format(backend_name)
+    if name == "job-object":
+        # Host-independent refusal matrix: limits, tree kill and the plan's
+        # filtered env; a declared fs/network dimension refuses before a spawn.
+        # Whether Windows is actually available is a ``wrap_plan`` concern.
+        from . import sandbox_windows
+
+        return sandbox_windows.refusal(profile, allow_network=allow_network)
     hosts = profile.network_hosts
     if hosts:
         return "{} cannot express a host allowlist".format(name)
     limits = declared_limits(profile)
-    if name == "sandbox-exec" or name == "landlock":
+    if name in ("sandbox-exec", "landlock", "bwrap"):
         unless = limits
     elif name == "docker":
         # #300 turned the refused declarations into real flags
         # (``--memory``/``--pids-limit``, one ``-e`` per allowed name); a
         # CPU-time cap still has no ``--cpus`` equivalent and is refused.
         unless = [item for item in limits if item == "max_cpu_seconds"]
-    elif name == "bwrap":
-        unless = limits + (["env_allow"] if profile.env_allow else [])
     else:
         unless = limits
     if unless:
@@ -432,7 +479,7 @@ def wrap_plan(
     home_path = Path(home).resolve()
     selected = backend(conn)
     name = "none" if selected in ("", "none", "off") else selected
-    digest = _profile_sha256(name, resolved)
+    configured_fallback = fallback(conn)
     mode = network_mode(resolved, allow_network)
     if mode == "hosts":
         # No backend here can pin a destination, and bridge/broad egress would
@@ -457,6 +504,20 @@ def wrap_plan(
     temp_path = _step_temp(step_temp, home_path, create=name != "none")
     resolve_paths(resolved.fs_read, home_path, temp_path, "fs_read")
     resolve_paths(resolved.fs_write, home_path, temp_path, "fs_write")
+    fallback_from: Optional[str] = None
+    fallback_reason: Optional[str] = None
+    if name == "landlock" and configured_fallback == "bwrap":
+        from . import sandbox_linux
+
+        reason = _landlock_fallback_reason(sandbox_linux.landlock_abi(), mode)
+        if reason is not None:
+            # The kernel cannot enforce this profile's Landlock dimension.
+            # bwrap must accept the very same profile (``_bwrap`` refuses what
+            # it cannot express) and its refusal propagates; never unwrap.
+            fallback_from = "landlock"
+            fallback_reason = reason
+            name = "bwrap"
+    digest = _profile_sha256(name, resolved)
     if name == "none":
         argv: Tuple[str, ...] = tuple(command)
         env: Optional[Tuple[Tuple[str, str], ...]] = None
@@ -474,10 +535,38 @@ def wrap_plan(
     elif name == "landlock":
         argv = tuple(_landlock(command, home_path, temp_path, resolved, allow_network))
         env = _child_env(resolved, home_path, name, temp_path)
+    elif name == "job-object":
+        argv = tuple(_job_object(command, resolved, allow_network))
+        env = _child_env(resolved, home_path, name, temp_path)
     else:
         raise ValidationError("unknown sandbox backend: {}".format(selected))
     return SandboxPlan(
-        backend=name, argv=argv, profile=resolved, profile_sha256=digest, env=env
+        backend=name, argv=argv, profile=resolved, profile_sha256=digest, env=env,
+        fallback_from=fallback_from, fallback_reason=fallback_reason,
+    )
+
+
+def note_fallback(conn, plan: SandboxPlan, target: str, tool: str) -> None:
+    """Record one proven configured fallback as an audit row and a metric.
+
+    A no-op unless ``plan.fallback_from`` is set; called right after
+    ``wrap_plan`` succeeds and before the child is spawned.
+    """
+    requested = getattr(plan, "fallback_from", None)
+    if requested is None:
+        return
+    obs.incr(conn, "sandbox.fallbacks")
+    obs.audit(
+        conn,
+        "sandbox.fallback",
+        actor="agent",
+        target=target,
+        detail=obs.redact({
+            "requested": requested,
+            "backend": plan.backend,
+            "tool": tool,
+            "reason": plan.fallback_reason,
+        }),
     )
 
 
@@ -692,6 +781,41 @@ def docker_args(
     return args
 
 
+def _job_object(
+    command: List[str],
+    profile: sandbox_profile.SandboxProfile,
+    allow_network: bool,
+) -> List[str]:
+    """Prefix the command with the Windows Job Object launcher.
+
+    The refusal matrix is host-independent and runs before the availability
+    check, so a declared fs/network dimension refuses with
+    ``SandboxUnsupported`` everywhere; ``env_allow`` is honoured through the
+    plan's filtered child environment (``_child_env``): the runtime starts the
+    launcher with ``Popen(env=plan.environment())`` and the launcher's
+    ``CreateProcessW`` keeps ``env=None``, so the child inherits that block.
+    bwrap accepts ``env_allow`` the same way. A baseline profile off Windows
+    raises ``ValidationError`` naming Windows (never falls back to an unconfined
+    run).
+    """
+    from . import sandbox_windows
+
+    refusal = sandbox_windows.refusal(profile, allow_network=allow_network)
+    if refusal:
+        raise SandboxUnsupported(refusal)
+    if platform.system() != "Windows":
+        raise ValidationError("job-object is only available on Windows")
+    encoded = sandbox_windows.encode_spec(sandbox_windows.job_spec(profile))
+    return [
+        sys.executable,
+        "-m",
+        "daythread.sandbox_windows",
+        "--spec",
+        encoded,
+        "--",
+    ] + list(command)
+
+
 def _sandbox_exec(
     command: List[str],
     home: Path,
@@ -764,11 +888,10 @@ def _bwrap(
             )
         )
     limits = declared_limits(profile)
-    if limits or profile.env_allow:
-        declared = limits + (["env_allow"] if profile.env_allow else [])
+    if limits:
         raise SandboxUnsupported(
             "bwrap cannot express {}; the run is refused rather than silently "
-            "unbounded".format(", ".join(declared))
+            "unbounded".format(", ".join(limits))
         )
     refusal = _legacy_file_refusal(profile, "bwrap")
     if refusal:

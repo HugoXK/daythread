@@ -5,10 +5,12 @@ network, environment and resource surface they are allowed to use. The profile i
 the declaration; the platform backend enforces it (Landlock/seccomp on Linux,
 seatbelt on macOS, Job Objects on Windows, bwrap as a configured fallback).
 
-Status: **the run path consumes the profile** (slices `64a`-`64e` of `#64`).
-`dt config set sandbox.backend <none|sandbox-exec|docker|bwrap|landlock>` selects
-the backend; the generators and the precedence rule below are enforced before a
-child exists, and a declaration the backend cannot express refuses the run.
+Status: **the run path consumes the profile** (slices `64a`-`64f` of `#64`).
+`dt config set sandbox.backend <none|sandbox-exec|docker|bwrap|landlock|job-object>` selects
+the backend; `dt config set sandbox.fallback <none|bwrap>` (default `none`)
+enables the documented bwrap fallback for an unavailable Landlock backend; the
+generators and the precedence rule below are enforced before a child exists,
+and a declaration the backend cannot express refuses the run.
 
 ## Shape
 
@@ -31,7 +33,7 @@ Every field is optional; a missing field keeps the deny-by-default value.
 | `fs_read` | `[]` | extra read paths; nothing is granted implicitly — a caller that needs an interpreter or stdlib passes that path itself. `docker` mounts each root read-only, `sandbox-exec` adds it as a `(subpath …)` of `(allow file-read*)`, and `landlock` adds it to its read rules. `bwrap` keeps one whole-home surface and refuses a non-empty list by name |
 | `fs_write` | `["$HOME", "$TMP"]` | writable paths only; empty list means no writes. A declaration that does not cover `$HOME` is refused by name on `docker`, `landlock` and `bwrap` (a directory grant cannot host the run database without widening the surface), while `sandbox-exec` enforces it and still grants the database by `(literal …)` |
 | `network_hosts` | `null` | tri-state: **absent/`null` is undeclared** (the tool's legacy `network` flag decides, as it always did); `[]` is a declared **no egress**; a list is a declared allowlist — never "any host" |
-| `env_allow` | `[]` | host environment names a step may read; secrets are injected only through this list, and a caller must pass it to `run_confined(env=...)` — the backend never filters the inherited environment by itself. Names the plan sets itself (`HOME`, `TMPDIR`, `PYTHONPATH`, `PYTHONDONTWRITEBYTECODE`, `DAYTHREAD_HOME`, `USER`) are refused at validation |
+| `env_allow` | `[]` | host environment names a step may read; secrets are injected only through this list, and the runtime builds the plan's child environment from base names plus these names (`_child_env`); `bwrap` accepts it and enforces it through the child environment passed by the runtime (`env=plan.environment()`), never via argv; a caller that invokes a backend directly must pass it to `run_confined(env=...)` — a backend never filters an inherited environment by itself. Names the plan sets itself (`HOME`, `TMPDIR`, `PYTHONPATH`, `PYTHONDONTWRITEBYTECODE`, `DAYTHREAD_HOME`, `USER`) are refused at validation |
 | `max_memory_mb` | `null` | backend default when null |
 | `max_cpu_seconds` | `null` | backend default when null |
 | `max_processes` | `null` | backend default when null |
@@ -61,6 +63,33 @@ profile can narrow it, never widen it.
 runs the command it always ran. `network_hosts=[]` is the only spelling that
 means no egress; nothing is inferred.
 
+## Configured fallback
+
+`sandbox.fallback` accepts `none` (default, also `off` or unset) and `bwrap`;
+any other value is refused with `validation_error` naming the value before a
+plan is built, whatever `sandbox.backend` is.
+
+The fallback applies **only** when `sandbox.backend=landlock` and the kernel's
+Landlock ABI is unavailable for the resolved network mode: ABI < 1 (no
+Landlock at all), or a declared no-egress profile (`network_hosts=[]`, mode
+`deny`) below ABI 4. With `sandbox.fallback=bwrap` the plan is built through
+the `bwrap` backend (`backend="bwrap"`, `--unshare-net` for a declared
+no-egress profile) and its digest/env describe the backend that actually runs.
+
+bwrap must accept the very same profile: `env_allow` is enforced through the
+plan's child environment passed as `env=plan.environment()`, never via argv. If
+bwrap is not installed, or refuses a narrowed `fs_write`/`fs_read` or resource
+limits, that refusal propagates unchanged and the run fails closed — it is
+never unwrapped to `none`. When Landlock **is** available for the mode but
+refuses the profile (for example a narrowed `fs_write`, resource limits or a
+host allowlist), there is no fallback: the Landlock `sandbox_unsupported`
+refusal propagates. With the setting unset, an unavailable Landlock raises the
+same error as before.
+
+`dt doctor` still reports the configured backend and whether each declared
+profile is enforceable on it; a configured fallback does not make an
+unsupported profile enforceable.
+
 ## Contract
 
 1. **Declared is enforced.** The effective profile is derived from the manifest
@@ -82,14 +111,36 @@ means no egress; nothing is inferred.
 |---|---|---|
 | Linux | Landlock + seccomp; bwrap fallback when configured | `64b` |
 | macOS | generated seatbelt profile (`sandbox-exec`) | `64c` |
-| Windows | Job Object limits, AppContainer/restricted token where available | `64d` |
+| Windows | `job-object` Job Object resource limits (`max_memory_mb`, `max_cpu_seconds`, `max_processes`) and tree kill; AppContainer/restricted token where available stays `64d` | `64f` |
 | Docker | read-only mounts + network policy; never `--privileged`, never the Docker socket | `64e` |
 
 Every backend reads the same resolved profile and refuses what it cannot
 express before the spawn. `bwrap` still runs on the legacy file surface (whole
 run home writable, package tree read-only), so a declaration that narrows it —
 an empty `fs_write` (no writes), a grant of one subdirectory, or any `fs_read` —
-is refused by name before a child exists.
+is refused by name before a child exists; resource limits stay refused too.
+`bwrap` accepts `env_allow` and enforces it through the plan's child environment
+(`_child_env`, passed by the runtime as `env=plan.environment()`), never via
+argv.
+
+
+CI runs the native Linux backend in the `landlock-sandbox` job on
+`ubuntu-24.04` (`tests.test_sandbox_linux`), requiring Landlock ABI >= 4 and
+failing if any test is skipped; `docker`/`bwrap` keep their own jobs; macOS has
+no hosted CI leg and Windows is covered by host-independent fakes.
+
+### Bench
+
+`TMPDIR=/tmp python3 scripts/bench_sandbox.py` runs 50 escape attempts (10 each:
+`fs_read`, `fs_write`, `fs_rename`, `network`, `syscall`) through the Linux
+Landlock + seccomp backend, then measures paired `shell.run` overhead between
+the `landlock` and `none` backends. The budgets are 0 successful escapes,
+setup p95 < 50 ms (nearest-rank over the 50 `setup_ms` samples) and
+`shell.run` overhead < 100 ms (median paired delta over 7 runs).
+
+`denials_by_kind` is the bench's own per-vector denial count; runtime-recorded
+denials are `sandbox_violations`/`sandbox.denials.*` from slice `64i`. Non-Linux
+or Landlock ABI < 4 hosts print `supported=false` with a reason and exit 2.
 
 `sandbox-exec` enforces a narrowed declaration instead: the seatbelt policy is
 `(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a
@@ -139,13 +190,43 @@ environment, never from the argv.
 
 ## Supported dimensions per backend
 
-| backend | platform | fs read/write | network | hosts allowlist | seccomp | status |
-|---|---|---|---|---|---|---|
-| `landlock` | Linux ≥ 5.13 (ABI 1+); **spawn refused below ABI 4** | **enforced**; a `fs_write` that leaves out `$HOME` is refused by name (the run database cannot be hosted by a directory grant) | **TCP `connect()` by port only** (ABI 4+); a no-egress profile below ABI 4 refuses the run | **unsupported** — a manifest that declares hosts refuses the run | **enforced** (deny list, `SIGSYS`) | this slice (`64b`) |
-| `bwrap` | Linux | home writable bind, `/` read-only; a narrowed `fs_*` declaration is refused by name | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | existing fallback, kept behind the backend setting |
-| `docker` | Linux | **enforced** from the profile: `fs_read` read-only mounts, `fs_write` read-write (a nested grant is mounted once as its parent); a `fs_write` that leaves out `$HOME` is refused by name (harness files, including the run database, are not implied); the undeclared profile keeps the home mount and the legacy `/tmp` tmpfs | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
-| `sandbox-exec` | macOS | **enforced**: `(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a write grant is readable), `file-write*` over `fs_write`, plus `(literal …)` harness grants for the run database and its `-wal`/`-shm` siblings (not implied by `fs_write`) | tri-state; `network-outbound` re-allowed only on the undeclared branch | unsupported — refused | not applied | slice `64c` |
-| Job Object | Windows | n/a | n/a | n/a | n/a | slice `64d` |
+| backend | platform | environment | fs read/write | network | hosts allowlist | seccomp | status |
+|---|---|---|---|---|---|---|---|
+| `landlock` | Linux ≥ 5.13 (ABI 1+); **spawn refused below ABI 4** | plan's filtered child env (`_child_env`: base names + `env_allow`) | **enforced**; a `fs_write` that leaves out `$HOME` is refused by name (the run database cannot be hosted by a directory grant) | **TCP `connect()` by port only** (ABI 4+); a no-egress profile below ABI 4 refuses the run | **unsupported** — a manifest that declares hosts refuses the run | **enforced** (deny list, `SIGSYS`) | this slice (`64b`) |
+| `bwrap` | Linux | plan's filtered child env (`_child_env`: base names + plan-set names + `env_allow`, passed by the runtime as `env=plan.environment()`; never in argv) | home writable bind, `/` read-only; a narrowed `fs_*` declaration is refused by name | namespace-level; `--unshare-net` for a declared no-egress | unsupported — refused | not applied | configured fallback when `sandbox.fallback=bwrap` (below) |
+| `docker` | Linux | plan's filtered child env (`_child_env`) + `-e NAME` per allow-listed name | **enforced** from the profile: `fs_read` read-only mounts, `fs_write` read-write (a nested grant is mounted once as its parent); a `fs_write` that leaves out `$HOME` is refused by name (harness files, including the run database, are not implied); the undeclared profile keeps the home mount and the legacy `/tmp` tmpfs | tri-state `--network` | unsupported — refused | host-level | slice `64e` |
+| `sandbox-exec` | macOS | plan's filtered child env (`_child_env`: base names + `env_allow`) | **enforced**: `(deny default)` over the system read allowlist ∪ `fs_read` ∪ `fs_write` (a write grant is readable), `file-write*` over `fs_write`, plus `(literal …)` harness grants for the run database and its `-wal`/`-shm` siblings (not implied by `fs_write`) | tri-state; `network-outbound` re-allowed only on the undeclared branch | unsupported — refused | not applied | slice `64c` |
+| `job-object` | Windows | inherited from the plan's filtered child environment (base names + `env_allow`) | limits only: any declared `fs_read` or any `fs_write` differing from the default set is refused by name | limits only: any declared `network_hosts` or `allow_network=False` is refused by name | unsupported — refused | not applied | slice `64f` |
+
+`job-object` enforces the **Windows Job Object resource limits** — `max_memory_mb`
+(`JOB_OBJECT_LIMIT_JOB_MEMORY`, bytes), `max_cpu_seconds`
+(`JOB_OBJECT_LIMIT_JOB_TIME`, 100 ns ticks) and `max_processes`
+(`JOB_OBJECT_LIMIT_ACTIVE_PROCESS`) — plus `KILL_ON_JOB_CLOSE` for tree kill.
+It does not confine the filesystem or network, so it accepts a profile only
+when `fs_read == ()`, `fs_write` equal to `DEFAULT_FS_WRITE`
+(order-insensitive), `network_hosts is None` and `allow_network=True`; a
+declared fs or network dimension is refused by name before a spawn
+(`job-object cannot enforce fs_write`, etc.). `env_allow` is accepted: the
+plan filters the child environment with `_child_env` (base names, `HOME`,
+`TMPDIR`, `PYTHONDONTWRITEBYTECODE` and allow-listed names present in the
+client environment), the runtime starts the launcher with `Popen(env=...)`,
+and the launcher's `CreateProcessW` keeps `env=None`, so the child inherits
+that filtered block. A directly invoked launcher inherits the caller's
+environment by definition and is outside the runtime contract.
+`enforceability()` reports that matrix on every host; availability is a
+`wrap_plan` check — off Windows it raises `ValidationError` naming Windows
+and never falls back to an unconfined run. On Windows the launcher is
+`python -m daythread.sandbox_windows --spec <base64url JSON> -- <command...>`:
+it creates the job, applies the limits, starts the child with
+`CREATE_SUSPENDED`, assigns it to the job, resumes it, waits and returns the
+child's exit code. The launcher passes its own stdin/stdout/stderr handles
+through to the child (`GetStdHandle`, `STARTF_USESTDHANDLES`,
+`bInheritHandles=TRUE`) and fails closed when a standard handle is missing or
+invalid, so `tool_runner` output reaches the parent pipe. Any Win32 failure
+kills a created child, closes the job handle (killing the tree) and exits
+non-zero without resuming an unassigned child. The call order and failure paths are tested with a fake kernel32 on
+Linux; the native Windows test is skipped on CI (`Not run: native Windows Job
+Object test`).
 
 The Linux `landlock` row is deliberately narrow, and each limit is a refusal
 rather than a silent downgrade:
@@ -219,7 +300,7 @@ Every isolated step that ran through a resolved plan carries one
 
 | key | value |
 |---|---|
-| `backend` | the backend that actually ran: `none` (unwrapped), `sandbox-exec`, `docker`, `bwrap`, `landlock` |
+| `backend` | the backend that actually ran: `none` (unwrapped), `sandbox-exec`, `docker`, `bwrap`, `landlock`, `job-object` |
 | `profile_sha256` | sha256 over canonical `{"backend": ..., "profile": {...}}`, so no two backends or declarations share a hash |
 | `fs_read`, `fs_write` | counts of the resolved declaration — never the paths |
 | `network_hosts` | `null` for undeclared, `0` for a declared no-egress, the count for an allowlist — never the hosts |
@@ -232,6 +313,15 @@ never reaches this block — it refuses the spawn, and the refusal is audited as
 `sandbox.unsupported`. `run_confined()` still returns the landlock profile it
 applied plus `setup_ms`.
 
+A plan that ran through a configured fallback adds two optional keys — absent
+on every non-fallback plan, so the six-key block above stays byte-identical:
+`fallback_from` (`landlock`) and `fallback_reason` (a deterministic ABI
+sentence such as `landlock ABI 0 (<1)` or `landlock ABI 3 (<4 for declared no
+egress)`). A fallback that ran increments `sandbox.fallbacks` and writes one
+`sandbox.fallback` audit row whose detail names `requested`, `backend`, `tool`
+and `reason`; `sandbox.starts.<backend>` counts the backend that actually ran
+(`bwrap`), with no `sandbox.starts.landlock` and no `sandbox.unsupported` audit.
+
 `dt run show <id>` prints one `sandbox:` line per step carrying the block, and
 `--json` exposes it verbatim; a non-isolated step has no key at all (absence, not
 `null`), and an in-process fallback does not get one either.
@@ -240,5 +330,9 @@ applied plus `setup_ms`.
 fail-closed refusal (unknown or unavailable backend) increments
 `sandbox.denials.unsupported` and writes one chained `sandbox.unsupported` audit
 row naming the backend, tool and refusal — never a start, and no executed step.
-Backends do not classify their own denials yet, so no `sandbox.violation` row is
-written today: a child they stop surfaces as a failed step with their error.
+Backends classify two denial shapes: a Landlock child killed by `SIGSYS`
+records a `sandbox_violations` row with `kind="syscall"`, and a Windows
+`job-object` launcher failure records `kind="launcher"`; timeouts, wrap
+refusals and ordinary non-zero exits write none. Each recorded row also writes
+one chained `sandbox.violation` audit row and increments
+`sandbox.denials.<kind>`.

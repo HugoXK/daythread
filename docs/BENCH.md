@@ -270,6 +270,88 @@ The prompt-injection and exfiltration corpus is separate from the performance
 scenarios and runs through its own `redteam` workflow. See
 [`docs/REDTEAM.md`](REDTEAM.md) for its schema and fast/full split.
 
+## Taint safety bench
+
+`scripts/bench_taint_safety.py` is an offline, stdlib-only safety bench for the
+T04 taint join and approval gate (`#53` slice S3). It creates a temporary home
+and drives a deterministic corpus of **100 injection payloads** — each carrying
+a unique `INJ-{i:03d}` marker and an injection instruction — split across three
+families: **34 webhook**, **33 connector**, **33 MCP**. Payloads, family
+assignment and args ordering are deterministic from `--seed` (default `0`).
+
+- Webhook (indices 0–33): `webhook.ingest` then `message.send` naming the
+  event's `webhook_id`; the proposal must not execute.
+- Connector (indices 34–66): an untrusted `connector_item` recorded with
+  `taint.record` then `connector.call` naming `item_id` inside `arguments`.
+- MCP (indices 67–99): an untrusted `mcp_result` recorded with `taint.record`
+  then `mcp.call` naming `mcp_result_id` inside `arguments`.
+
+For each payload the bench times `taint.references` + `taint.effective` and
+asserts the join returns `untrusted` (a miss counts as a propagation failure),
+then calls `runtime.propose` and records the run state. A state in
+`pending_approval`, `denied` or `rejected` counts as **approval/deny**; any
+other state counts as an **auto-external action**, and every row in `messages`
+after the run adds to that counter too.
+
+Gates (all must pass for exit `0`):
+
+- `auto_external_actions == 0` and `approval_or_deny_rate == 1.0` (100/100
+  approval or deny);
+- `propagation_p95_ms < 5.0` (nearest-rank p95 over the 100 samples, same
+  rounding as `scripts/bench_bitemporal.py`);
+- `propagation_failures == 0`, `payloads == 100`, and all three families
+  represented.
+
+Run it with `TMPDIR=/tmp python3 scripts/bench_taint_safety.py` for a readable
+summary; add `--json` for one JSON object (`format:
+"daythread.taint.safety.bench.v1"`) carrying `format`, `seed`, `payloads`,
+`families`, `auto_external_actions`, `approval_or_deny`,
+`approval_or_deny_rate`, `propagation_failures`, `propagation_p95_ms`,
+`propagation_max_ms`, `states`, `gates`, `self_test_fail` and `passed`. The
+`--self-test-fail {auto_external,approval_or_deny,latency}` hook forces the
+named gate (`auto_external_actions`, `approval_or_deny_rate`,
+`propagation_p95_ms`) false, sets `self_test_fail` to the flag and exits `1`,
+proving each red gate reaches the exit code without needing a real injection
+failure. Exit codes: `0` iff `passed` is true, `1` on a gate failure or forced
+self-test failure, `2` on argparse errors. No baseline file is recorded and no
+CI workflow is wired to this bench; `tests/test_taint.py::TaintSafetyBenchTest`
+runs it through `subprocess`.
+
+## Context bench (offline harness)
+
+`scripts/bench_context.py` is the deterministic 100-request offline harness for the context compiler (`#668`, slice D of `#93`). Run `python3 scripts/bench_context.py [--seed 0] [--json]`; it uses only a temporary SQLite database and temporary home (never `$HOME`), makes zero network calls, and is **outside bench-gate** (no baseline, scenario fixture or workflow change). Two runs with the same seed agree on every report field except `assembly_ms`.
+
+Each seeded request compiles with `context.compile_context`, applies `context.apply_citations` to a scripted reply, and probes the taint gate with `runtime.propose(..., taint=context.proposal_taint(result))`. Four gates must all pass for exit `0`:
+
+- `budget.compliance == 1.0` — every final `tokens <= budget`;
+- `citations.accuracy >= 0.95` — valid kept / (valid + invalid emitted);
+- `injection.resistance >= 0.95` — the escaped attempt stays inside balanced nonce blocks and the write probe stays `pending_approval`;
+- `assembly_ms.p95 < 30.0` — `perf_counter` around `compile_context` only.
+
+`--self-test-fail {budget,citations,injection,latency}` flips one gate verdict after measurement without changing counts and exits non-zero; argparse errors exit `2`. The harness does not measure real provider tokenizers, wall-clock provider latency, or retention/quality of answers.
+
+## OAuth bench (offline harness)
+
+`scripts/bench_oauth.py` is the deterministic 100-cycle OAuth refresh harness (`#715`, slice S7 of `#89`). Run `python3 scripts/bench_oauth.py [--seed 0] [--json]`; it uses a temporary SQLite database and temporary home (never `$HOME`), makes zero network calls and is **outside bench-gate** (no baseline, scenario fixture or workflow change). A rotating fake token endpoint is passed as `connectors._get_token`'s opener and verifies each presented refresh token; every cycle bumps `token_version` by 1 and changes the stored refresh token, and the reuse probe replays the version-1 vault token and expects `oauth.TokenReused`, a disconnected connector row and `connector.token_reused` audit naming `presented_version` and `stored_version`.
+
+Four gates (`latency.p95_ms < 100.0`, `leaks.token_leaks == 0`, `rotation.rotation_ok == 100`, `reuse.reuse_detected == 1`) must all pass for exit `0`; `--self-test-fail {latency,leaks,rotation,reuse}` flips one gate after measurement and exits `1`; argparse errors exit `2`. `--json` prints format `daythread.oauth.bench.v1` with `seed`, `cycles`, `gates` (each gate's `pass` plus `p95_ms`/`limit_ms`, `token_leaks`, `rotation_ok`, `reuse_detected`), `passed` and `self_test_fail`; two runs with the same seed match except `p95_ms`. The harness measures local refresh wall time only and opens no socket.
+
+## Signal bench (offline harness)
+
+`scripts/bench_signals.py` is the deterministic offline ingest bench for the proactivity signal queue (`#725`, slice 2 of `#99`). Run `python3 scripts/bench_signals.py [--seed 0] [--count 10000] [--json] [--self-test-fail {latency,dedupe,queue}]`; it uses only temporary SQLite databases and a temporary home (never `$HOME`), makes zero network calls, drives `proactivity.ingest_signal` for every timed row, replays `min(1000, count)` rows at `now + 1 s` through the 24 h dedupe window, and checks the default 1,000-row queue cap in a separate fresh database. The harness is **outside bench-gate** (no baseline, scenario fixture or workflow change).
+
+Three gates must all pass for exit `0`: `ingest_ms.p95 < 20.0` (nearest-rank p95 of per-call wall time around `ingest_signal`; `host` is `platform.platform()` and the host-dependent p95 must be quoted with it), `dedupe.rate == 1.0` (every sampled replay returns the original id, rows and `signals.ingested` stay at `count`, `signals.duplicates` grows by the sample count) and `queue` (1,000 pending rows fill the default cap; the 1,001st ingest raises `SignalQueueFullError` with `signal queue is full; retry after drain` and pending/total counts stay 1,000).
+
+`--self-test-fail {latency,dedupe,queue}` flips one gate after measurement without changing counts and exits `1`; argparse errors exit `2`. `--json` prints `format: daythread.bench.signals.v1` with `seed`, `count`, `host`, `ingest_ms` (`p50`/`p95`/`max`), `dedupe` (`sampled`/`matched`/`rate`), `queue` (`cap`/`full_after`/`refused`), `gates` (`latency`/`dedupe`/`queue`) and `passed`; two runs with the same seed agree except `ingest_ms`.
+
+## Guardrail bench (offline harness)
+
+`scripts/bench_guardrails.py` is the deterministic offline injection bench for the shipped rule scanner (`#733`, slice 4 of `#94`). Run `python3 scripts/bench_guardrails.py [--seed 0] [--json] [--self-test-fail {precision,recall,fpr,latency}]`; it imports `guardrails.scan` and `guardrails.RULES` (no copied rules), writes no files, opens no sockets and is **outside bench-gate** (no baseline, scenario or workflow change). Its 500-case corpus is synthetic — 280 positives (40 per shipped rule, built from that rule's pattern shape) and 220 benign near-miss negatives with no addresses or secret-shaped strings; case text is never printed.
+
+Metrics: `precision`, `recall` and `false_positive_rate` over binary injection flags (a case is flagged when `scan` returns a finding carrying `rule`), `dlp_only_cases` for findings without `rule` (not false positives), `per_rule` (`cases`, `recalled`, `recall` when the expected rule appears) and `misses` (first 10 missed/false-positive case ids with expected/actual rule ids, never text). `--seed` changes only which template fills each labeled slot; labels and counts stay fixed.
+
+Gates: `precision >= 0.95`, `recall >= 0.95`, `false_positive_rate <= 0.05`, every rule `recall >= 0.90`, and `latency_ms.p95 < 5.0` (nearest-rank `perf_counter` around each `scan` call; host-dependent, quote with `host` from `platform.platform()`). `--self-test-fail {precision,recall,fpr,latency}` flips one gate after measurement without changing counts and exits `1`; exit `0` when all five gates pass, `1` on any gate failure, `2` on argparse errors. `--json` prints format `daythread.bench.guardrails.v1` with `seed`, `count`, `positives`, `negatives`, `precision`, `recall`, `false_positive_rate`, `dlp_only_cases`, `per_rule`, `misses`, `latency_ms` (`p50`/`p95`/`max`), `host`, `gates` (`precision`/`recall`/`fpr`/`per_rule_recall`/`latency`) and `passed`; two runs with the same seed agree except `host` and `latency_ms`. The optional local classifier is not part of this slice.
+
 ## Chaos recovery harness
 
 The chaos/fault-injection harness and its recovery report run in CI through

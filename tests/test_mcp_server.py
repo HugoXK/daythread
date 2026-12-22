@@ -1,3 +1,4 @@
+import json
 import sys
 import tempfile
 import unittest
@@ -36,6 +37,22 @@ class McpServerTest(unittest.TestCase):
         if allow_write:
             command.append("--allow-write")
         return mcp.McpStdioClient(command, cwd=ROOT, timeout=10)
+
+    def _stored_fact(self, fact_id):
+        conn = connect(self.db_path)
+        try:
+            fact = memory.get_fact(conn, fact_id)
+            event = conn.execute(
+                "SELECT source, taint FROM events WHERE id = ?",
+                (fact["provenance"][0],),
+            ).fetchone()
+            evidence = conn.execute(
+                "SELECT taint FROM evidence WHERE id = ?",
+                (fact["primary_evidence_id"],),
+            ).fetchone()
+            return fact, event, evidence
+        finally:
+            conn.close()
 
     def test_read_only_tools_and_search(self):
         client = self._client()
@@ -170,8 +187,6 @@ class McpServerTest(unittest.TestCase):
                     "intent": "mcp proposal",
                 },
             )
-            import json
-
             proposal = json.loads(result["content"][0]["text"])
             self.assertEqual(proposal["state"], "pending_approval")
             conn = connect(self.db_path)
@@ -182,6 +197,133 @@ class McpServerTest(unittest.TestCase):
                 conn.close()
         finally:
             client.close()
+
+    def test_memory_remember_structured_fact_is_untrusted(self):
+        client = self._client(allow_write=True)
+        try:
+            client.start()
+            client.initialize()
+            result = client.call_tool(
+                "daythread.memory_remember",
+                {
+                    "subject_type": "person",
+                    "subject_id": "maya",
+                    "predicate": "role",
+                    "value": "co-founder",
+                },
+            )
+        finally:
+            client.close()
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual(payload["existing"], [])
+        self.assertEqual(len(payload["created"]), 1)
+        _, event, evidence = self._stored_fact(payload["created"][0]["id"])
+        self.assertEqual(event["source"], "mcp")
+        self.assertEqual(event["taint"], "untrusted")
+        self.assertEqual(evidence["taint"], "untrusted")
+
+    def test_memory_remember_text_fact_is_untrusted(self):
+        client = self._client(allow_write=True)
+        try:
+            client.start()
+            client.initialize()
+            result = client.call_tool(
+                "daythread.memory_remember", {"text": "Maya is my co-founder"}
+            )
+            with self.assertRaises(McpError) as caught:
+                client.call_tool(
+                    "daythread.memory_remember", {"text": "just a sentence"}
+                )
+        finally:
+            client.close()
+        payload = json.loads(result["content"][0]["text"])
+        self.assertEqual(payload["existing"], [])
+        self.assertEqual(len(payload["created"]), 1)
+        stored, event, evidence = self._stored_fact(payload["created"][0]["id"])
+        self.assertEqual(stored["created_by"], "mcp")
+        self.assertEqual(stored["metadata"]["span"], "Maya is my co-founder")
+        self.assertEqual(event["source"], "extractor")
+        self.assertEqual(event["taint"], "untrusted")
+        self.assertEqual(evidence["taint"], "untrusted")
+        self.assertIn("nothing structured found in text", str(caught.exception))
+
+    def test_propose_plan_ignores_caller_taint(self):
+        client = self._client(allow_write=True)
+        try:
+            client.start()
+            client.initialize()
+            write_result = client.call_tool(
+                "daythread.propose_plan",
+                {
+                    "steps": [
+                        {
+                            "id": "s1",
+                            "tool": "note.write",
+                            "args": {"path": "mcp.md", "content": "hello"},
+                        }
+                    ],
+                    "taint": "trusted",
+                },
+            )
+            read_result = client.call_tool(
+                "daythread.propose_plan",
+                {
+                    "steps": [{"id": "s1", "tool": "calendar.list", "args": {}}],
+                    "taint": "trusted",
+                },
+            )
+        finally:
+            client.close()
+        write_proposal = json.loads(write_result["content"][0]["text"])
+        read_proposal = json.loads(read_result["content"][0]["text"])
+        self.assertEqual(write_proposal["state"], "pending_approval")
+        self.assertEqual(read_proposal["state"], "completed")
+        conn = connect(self.db_path)
+        try:
+            write_run = conn.execute(
+                "SELECT taint FROM runs WHERE id = ?", (write_proposal["id"],)
+            ).fetchone()
+            read_run = conn.execute(
+                "SELECT taint FROM runs WHERE id = ?", (read_proposal["id"],)
+            ).fetchone()
+            approval = conn.execute(
+                "SELECT taint FROM approvals WHERE run_id = ?",
+                (write_proposal["id"],),
+            ).fetchone()
+        finally:
+            conn.close()
+        self.assertIsNotNone(write_run)
+        self.assertIsNotNone(read_run)
+        self.assertIsNotNone(approval)
+        self.assertEqual(write_run["taint"], "untrusted")
+        self.assertEqual(read_run["taint"], "untrusted")
+        self.assertEqual(approval["taint"], "untrusted")
+
+    def test_propose_plan_schema_has_no_taint_input(self):
+        client = self._client(allow_write=True)
+        try:
+            client.start()
+            client.initialize()
+            tools = {tool["name"]: tool for tool in client.list_tools()}
+            schema = tools["daythread.propose_plan"]["inputSchema"]
+            self.assertNotIn("taint", schema["properties"])
+            result = client.call_tool(
+                "daythread.propose_plan",
+                {
+                    "steps": [
+                        {
+                            "id": "s1",
+                            "tool": "note.write",
+                            "args": {"path": "mcp.md", "content": "hello"},
+                        }
+                    ],
+                    "taint": "trusted",
+                },
+            )
+        finally:
+            client.close()
+        proposal = json.loads(result["content"][0]["text"])
+        self.assertEqual(proposal["state"], "pending_approval")
 
     def test_approvals_and_today_redact_a_key_named_secret(self):
         # #358 F3: both MCP tools are read surfaces; the run row must come

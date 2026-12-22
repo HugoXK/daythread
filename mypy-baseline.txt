@@ -44,8 +44,8 @@
 # baselined errors in daythread/policy.py, so the same two pre-existing
 # errors moved down by 21 (192->213, 211->232).  Same owner, same
 # messages; no error was added or fixed here.
-daythread/policy.py:213:override  # owner=HugoXK issue=#66
-daythread/policy.py:232:call-arg  # owner=HugoXK issue=#66
+daythread/policy.py:231:override  # owner=HugoXK issue=#66
+daythread/policy.py:250:call-arg  # owner=HugoXK issue=#66
 daythread/memory.py:982:var-annotated  # owner=HugoXK issue=#66
 daythread/memory.py:1728:arg-type  # owner=HugoXK issue=#66
 daythread/memory.py:1728:return-value  # owner=HugoXK issue=#66
