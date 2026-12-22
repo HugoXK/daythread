@@ -24,6 +24,7 @@ from daythread import proactivity
 from daythread.db import connect, init_db, set_setting
 
 FORMAT = "daythread.bench.proactivity_stream.v1"
+METRICS_FORMAT = "daythread.eval.metrics.v1"
 BASELINE_FORMAT = "daythread.proactivity_quality.baseline.v1"
 KINDS = ("calendar", "mail", "task", "webhook")
 LABELS = ("should_interrupt", "should_wait", "should_never")
@@ -33,6 +34,8 @@ EVENT_FIELDS = ("ts", "kind", "source", "payload", "label", "urgency")
 METRIC_KEYS = ("precision_at_anchor", "recall_must", "fp_per_day", "interruption_cost")
 DRIFT_KEYS = ("precision_at_anchor", "recall_must", "fp_per_day", "interruption_cost",
               "budget_violations", "coverage")
+EXPORT_METRICS = ("precision_at_anchor", "recall_must", "fp_per_day", "interruption_cost",
+                  "budget_violations", "coverage")
 BOOTSTRAP_RESAMPLES = 2000
 EMAIL_RE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+")
 MAX_PER_DAY = int(proactivity.DEFAULTS["proactivity.max_per_day"])
@@ -46,6 +49,10 @@ class StreamError(ValueError):
 
 class BaselineError(ValueError):
     """A baseline schema violation."""
+
+
+class MetricsError(ValueError):
+    """A metrics export failure."""
 
 
 def _is_finite_number(value):
@@ -355,6 +362,31 @@ def gate_failures(metrics, min_precision, min_recall, max_fp_per_day):
     return failures
 
 
+def metrics_document(result):
+    metrics = {}
+    for strategy, entries in result["strategies"].items():
+        for key in EXPORT_METRICS:
+            name = "proactivity.eval.{}.{}.{}".format(result["stream"], strategy, key)
+            if key not in entries:
+                raise MetricsError("missing metric {}".format(name))
+            value = entries[key]
+            if value is None and key == "precision_at_anchor":
+                continue
+            if not _is_finite_number(value):
+                raise MetricsError("metric {} is not a finite number".format(name))
+            metrics[name] = value
+    return {"format": METRICS_FORMAT, "source": "proactivity", "metrics": metrics}
+
+
+def write_metrics(path, result):
+    document = metrics_document(result)
+    try:
+        Path(path).write_text(json.dumps(document, indent=2, sort_keys=True) + "\n",
+                              encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        raise MetricsError("{}: {}".format(path, exc))
+
+
 def evaluate(stream, strategy="both", seed=0, min_precision=0.95,
              min_recall=0.9, max_fp_per_day=1.0, replay_check=True,
              baseline=None, drift_tolerance=0.0):
@@ -411,6 +443,7 @@ def main(argv=None):
     parser.add_argument("--max-fp-per-day", type=float, default=1.0)
     parser.add_argument("--baseline", default=None)
     parser.add_argument("--drift-tolerance", type=float, default=0.0)
+    parser.add_argument("--metrics-out", default=None)
     args = parser.parse_args(argv)
     if not 0 <= args.min_precision <= 1 or not 0 <= args.min_recall <= 1 or args.max_fp_per_day < 0:
         print("gate error: thresholds out of range", file=sys.stderr)
@@ -433,6 +466,12 @@ def main(argv=None):
     except Exception as exc:
         print("metric error: {}: {}".format(type(exc).__name__, exc), file=sys.stderr)
         return 1
+    if args.metrics_out is not None:
+        try:
+            write_metrics(args.metrics_out, result)
+        except MetricsError as exc:
+            print("metrics error: {}".format(exc), file=sys.stderr)
+            return 2
     if args.as_json:
         print(json.dumps(result, sort_keys=True))
     else:
