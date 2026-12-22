@@ -1,10 +1,11 @@
 # Local tracing and opt-in OTLP export
 
 Daythread can record local spans for runs, steps, tools, policy evaluations and
-approval waits. Spans stay in the local `events` ledger until an explicit,
-opt-in flush sends a bounded batch over OTLP/HTTP JSON. There is no background
-exporter, automatic flush or third-party dependency. Span data uses the
-existing `events` ledger, so there is no new table and no schema migration.
+approval waits. Sampling can reduce which child spans are written while always
+keeping run roots and error spans. Spans stay in the local `events` ledger until
+an explicit, opt-in flush sends a bounded batch over OTLP/HTTP JSON. There is no
+background exporter, automatic flush or third-party dependency. Span data uses
+the existing `events` ledger, so there is no new table and no schema migration.
 
 ## Span model
 
@@ -65,7 +66,10 @@ audit rows, which avoids recursion.
 ## Settings and disabled mode
 
 The settings are `otel.enabled` (default `false`), `otel.service_name` (default
-`daythread`), `otel.max_attributes` (default 32), `otel.max_attribute_value`
+`daythread`), `otel.sample_ratio` (default `1.0`, a number from 0 to 1; other
+values raise
+`ValidationError("otel.sample_ratio must be a number between 0 and 1")`),
+`otel.max_attributes` (default 32), `otel.max_attribute_value`
 (default 256), `otel.endpoint` (default empty), `otel.allow_hosts` (default
 empty), `otel.token` (default empty; `DAYTHREAD_OTEL_TOKEN` wins when set),
 `otel.batch_size` (default 100, 1..1000), `otel.buffer_max` (default 1000,
@@ -79,6 +83,28 @@ socket is opened. A run executes exactly as it did before tracing existed. The
 executed step payload gains additive `trace_id` and `span_id` correlation keys
 only when tracing is enabled. Toggling tracing writes the `otel.enabled` or
 `otel.disabled` audit row with actor `user`.
+
+## Sampling
+
+`otel.sample_ratio` is a number in `[0, 1]` (default `1.0`). `0` records only
+run roots and error spans; the default `1` records every span, reproducing the
+pre-sampling behavior. For a given ratio, the decision depends only on the
+trace id: the first eight bytes of
+`SHA-256(trace_id)` are read as a 64-bit fraction and compared with the ratio.
+All children of a trace therefore share the decision; the calculation does not
+consult the clock, a random source, process state, SQLite rows or payload
+fields. The setting is read per span, so changing it affects later spans.
+
+Run roots are always recorded, and spans finished with `status="error"` are
+always recorded even when sampled out. A sampled-out span still allocates its
+ids, keeps the current context, updates its attributes/dropped bookkeeping and
+writes the run's `trace_id`/`span_id` correlation keys into executed step
+payloads, but it writes no event and changes no existing payload fields; it
+adds one to `otel.spans_sampled_out` instead of `otel.spans_recorded`. Because
+there is no event row, a sampled-out span is not exported. When tracing is
+disabled the ratio is never read, so an invalid value does not affect the
+disabled path. `otel status` reports the current ratio and the sampled-out
+counter.
 
 ## OTLP/HTTP JSON export (slice 2a)
 
@@ -145,7 +171,8 @@ dt otel disable
 dt otel trace <run_id> [--json]
 ```
 
-`status` reports the enabled flag, service name, allowlist, caps and counters.
+`status` reports the enabled flag, service name, allowlist, caps, sample ratio
+and counters.
 `enable` and `disable` update the setting and write the audit row. `trace`
 prints the run's span tree ordered by start time, with ids, names, durations,
 status and allowlisted attributes; a run without spans exits 0 and prints
@@ -157,8 +184,8 @@ status and allowlisted attributes; a run without spans exits 0 and prints
   background export.
 - Rows skipped by the bounded queue leave export consideration but remain in
   the local ledger.
-- Sampling, per-export headers, CLI export, background flush and
-  `dt otel test` are slice 2b and are not present here.
+- Per-export headers, CLI export, background flush and `dt otel test` are
+  slice 2b and are not present here.
 - The runtime's step execution path is instrumented for both sequential and
   parallel workers. A context does not automatically cross into threads that a
   tool starts itself.

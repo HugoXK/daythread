@@ -9,7 +9,9 @@ from __future__ import annotations
 
 import asyncio
 import contextvars
+import hashlib
 import json
+import math
 import os
 import sqlite3
 import time
@@ -48,10 +50,12 @@ ATTRIBUTE_ALLOWLIST = frozenset(
 )
 SPAN_NAMES = frozenset({"run", "step", "tool", "policy.evaluate", "approval.wait"})
 DEFAULT_SERVICE_NAME = "daythread"
+DEFAULT_SAMPLE_RATIO = 1.0
 DEFAULT_MAX_ATTRIBUTES = 32
 DEFAULT_MAX_ATTRIBUTE_VALUE = 256
 SPANS_RECORDED = "otel.spans_recorded"
 SPANS_DROPPED = "otel.spans_dropped"
+SPANS_SAMPLED_OUT = "otel.spans_sampled_out"
 ATTRIBUTES_DROPPED = "otel.attributes_dropped"
 DEFAULT_BATCH_SIZE = 100
 DEFAULT_BUFFER_MAX = 1000
@@ -108,6 +112,32 @@ def _positive_int(conn: sqlite3.Connection, key: str, default: int) -> int:
     return value
 
 
+def _sample_ratio(conn: sqlite3.Connection) -> float:
+    raw = get_setting(conn, "otel.sample_ratio")
+    if raw is None:
+        return DEFAULT_SAMPLE_RATIO
+    try:
+        value = float(str(raw).strip())
+    except (TypeError, ValueError):
+        raise ValidationError(
+            "otel.sample_ratio must be a number between 0 and 1"
+        )
+    if not math.isfinite(value) or value < 0.0 or value > 1.0:
+        raise ValidationError(
+            "otel.sample_ratio must be a number between 0 and 1"
+        )
+    return value
+
+
+def sampled(trace_id: str, ratio: float) -> bool:
+    if ratio >= 1.0:
+        return True
+    if ratio <= 0.0:
+        return False
+    digest = hashlib.sha256(trace_id.encode("ascii")).digest()
+    return int.from_bytes(digest[:8], "big") / float(2 ** 64) < ratio
+
+
 def _caps(conn: sqlite3.Connection) -> "tuple[int, int]":
     return (
         _positive_int(conn, "otel.max_attributes", DEFAULT_MAX_ATTRIBUTES),
@@ -122,8 +152,9 @@ def _counters(conn: sqlite3.Connection) -> Dict[str, float]:
     return {
         name: snapshot.get(name, 0.0)
         for name in (
-            SPANS_RECORDED, SPANS_DROPPED, ATTRIBUTES_DROPPED,
-            SPANS_EXPORTED, EXPORT_FAILURES, BUFFER_DROPPED, EXPORT_MS,
+            SPANS_RECORDED, SPANS_DROPPED, SPANS_SAMPLED_OUT,
+            ATTRIBUTES_DROPPED, SPANS_EXPORTED, EXPORT_FAILURES,
+            BUFFER_DROPPED, EXPORT_MS,
         )
     }
 
@@ -131,6 +162,7 @@ def _counters(conn: sqlite3.Connection) -> Dict[str, float]:
 def status(conn: sqlite3.Connection) -> Dict[str, Any]:
     """Return the current tracing configuration and local counters."""
     max_attributes, max_attribute_value = _caps(conn)
+    sample_ratio = _sample_ratio(conn)
     counters = _counters(conn)
     return {
         "enabled": _enabled(conn),
@@ -138,9 +170,11 @@ def status(conn: sqlite3.Connection) -> Dict[str, Any]:
         "allowlist": sorted(ATTRIBUTE_ALLOWLIST),
         "max_attributes": max_attributes,
         "max_attribute_value": max_attribute_value,
+        "sample_ratio": sample_ratio,
         "counters": counters,
         "otel.spans_recorded": counters[SPANS_RECORDED],
         "otel.spans_dropped": counters[SPANS_DROPPED],
+        "otel.spans_sampled_out": counters[SPANS_SAMPLED_OUT],
         "otel.attributes_dropped": counters[ATTRIBUTES_DROPPED],
         "otel.spans_exported": counters[SPANS_EXPORTED],
         "otel.export_failures": counters[EXPORT_FAILURES],
@@ -660,6 +694,7 @@ class Span:
         max_attributes: int,
         max_attribute_value: int,
         attributes: Optional[Dict[str, Any]] = None,
+        sample_ratio: float = 1.0,
     ) -> None:
         self.conn = conn
         self.name = name
@@ -673,6 +708,7 @@ class Span:
         self.attributes: Dict[str, Any] = {}
         self._max_attributes = int(max_attributes)
         self._max_attribute_value = int(max_attribute_value)
+        self._sample_ratio = float(sample_ratio)
         self._dropped = 0
         self._finished = False
         self._token: Optional[contextvars.Token] = None
@@ -752,6 +788,14 @@ class Span:
         if self._dropped:
             _bump(self.conn, ATTRIBUTES_DROPPED, self._dropped)
 
+        if not (
+            self.status == "error"
+            or self.parent_span_id is None
+            or sampled(self.trace_id, self._sample_ratio)
+        ):
+            _bump(self.conn, SPANS_SAMPLED_OUT, 1.0)
+            return
+
         payload = {
             "name": self.name,
             "trace_id": self.trace_id,
@@ -814,6 +858,7 @@ def span(
     if not _enabled(conn):
         return _NULL_SCOPE
     max_attributes, max_attribute_value = _caps(conn)
+    sample_ratio = _sample_ratio(conn)
     span_name = str(name)
     if span_name not in SPAN_NAMES:
         _bump(conn, SPANS_DROPPED, 1.0)
@@ -845,6 +890,7 @@ def span(
         max_attributes,
         max_attribute_value,
         attributes,
+        sample_ratio=sample_ratio,
     )
     return _SpanScope(created)
 
@@ -1012,6 +1058,7 @@ def finish_run(
             part.capitalize() for part in str(state).split("_")
         )
     max_attributes, max_attribute_value = _caps(conn)
+    sample_ratio = _sample_ratio(conn)
     root = Span(
         conn,
         "run",
@@ -1022,6 +1069,7 @@ def finish_run(
         max_attributes,
         max_attribute_value,
         {"run.id": run_id},
+        sample_ratio=sample_ratio,
     )
     root.finish(status=status, error_class=error_class)
 

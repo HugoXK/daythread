@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -390,6 +391,313 @@ class OtelRuntimeTest(unittest.TestCase):
         code, out, _ = self._cli("otel", "trace", untraced["id"])
         self.assertEqual(code, 0)
         self.assertIn("no spans recorded", out)
+
+
+class OtelSamplingTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        set_setting(self.conn, "otel.enabled", "true")
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _spans(self):
+        rows = self.conn.execute(
+            "SELECT payload FROM events WHERE source = 'otel' AND type = 'span' "
+            "ORDER BY rowid"
+        ).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
+
+    def _cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--home", str(self.home)] + list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def _run(self):
+        run = runtime.propose(
+            self.conn,
+            self.home,
+            "message.send",
+            {"to": "maya@example.com", "subject": "Deck", "body": "hi"},
+            intent="send",
+        )
+        self.assertEqual(run["state"], "pending_approval")
+        return run
+
+    def _record_trace(self, trace_id):
+        with otel.span(
+            self.conn,
+            "run",
+            trace_id=trace_id,
+            parent_span_id=None,
+            attributes={"run.id": "run-" + trace_id[:4]},
+        ):
+            with otel.span(
+                self.conn,
+                "step",
+                attributes={
+                    "step.id": "s1",
+                    "step.kind": "note.write",
+                    "step.seq": 0,
+                },
+            ):
+                pass
+            with otel.span(
+                self.conn, "tool", attributes={"tool.name": "note.write"}
+            ):
+                pass
+
+    def test_default_ratio_records_every_span_and_status_reports_ratio(self):
+        before = otel.status(self.conn)
+        self.assertEqual(before["sample_ratio"], 1.0)
+        self.assertEqual(before["otel.spans_sampled_out"], 0.0)
+        self.assertEqual(before["counters"][otel.SPANS_SAMPLED_OUT], 0.0)
+        self.assertEqual(before["otel.spans_recorded"], 0.0)
+        for key in (
+            "enabled",
+            "service_name",
+            "allowlist",
+            "max_attributes",
+            "max_attribute_value",
+            "counters",
+            "otel.spans_recorded",
+            "otel.spans_dropped",
+            "otel.attributes_dropped",
+            "otel.spans_exported",
+            "otel.export_failures",
+            "otel.buffer_dropped",
+            "otel.export_ms",
+            "export",
+        ):
+            self.assertIn(key, before)
+
+        self._record_trace(TRACE_ID)
+        spans = self._spans()
+        self.assertEqual(sorted(span["name"] for span in spans), ["run", "step", "tool"])
+        self.assertEqual(obs.snapshot(self.conn).get(otel.SPANS_RECORDED), 3.0)
+        self.assertEqual(
+            obs.snapshot(self.conn).get(otel.SPANS_SAMPLED_OUT, 0.0), 0.0
+        )
+        after = otel.status(self.conn)
+        self.assertEqual(after["sample_ratio"], 1.0)
+        self.assertEqual(after["otel.spans_recorded"], 3.0)
+        self.assertEqual(after["otel.spans_sampled_out"], 0.0)
+        self.assertIs(otel.sampled("a" * 32, 1.0), True)
+
+    def test_zero_ratio_keeps_roots_and_errors_and_counts_sampled_out(self):
+        set_setting(self.conn, "otel.sample_ratio", "0")
+        self.conn.commit()
+        with otel.span(
+            self.conn,
+            "run",
+            trace_id=TRACE_ID,
+            parent_span_id=None,
+            attributes={"run.id": "run-1"},
+        ):
+            with otel.span(
+                self.conn, "step", attributes={"step.id": "s1", "step.seq": 0}
+            ) as step:
+                step_id = step.span_id
+                with otel.span(
+                    self.conn, "tool", attributes={"tool.name": "note.write"}
+                ) as tool:
+                    tool.finish(status="error", error_class="ValueError")
+
+        spans = self._spans()
+        self.assertEqual(len(spans), 2)
+        by_name = {span["name"]: span for span in spans}
+        self.assertEqual(sorted(by_name), ["run", "tool"])
+        self.assertIsNone(by_name["run"]["parent_span_id"])
+        self.assertEqual(by_name["tool"]["status"], "error")
+        self.assertEqual(by_name["tool"]["parent_span_id"], step_id)
+        self.assertEqual(obs.snapshot(self.conn).get(otel.SPANS_RECORDED), 2.0)
+        self.assertEqual(obs.snapshot(self.conn).get(otel.SPANS_SAMPLED_OUT), 1.0)
+        status = otel.status(self.conn)
+        self.assertEqual(status["sample_ratio"], 0.0)
+        self.assertEqual(status["counters"][otel.SPANS_SAMPLED_OUT], 1.0)
+        self.assertEqual(status["otel.spans_sampled_out"], 1.0)
+        self.assertEqual(status["otel.spans_recorded"], 2.0)
+
+    def test_trace_decision_is_deterministic_and_shared_by_children(self):
+        def independent(trace_id):
+            digest = hashlib.sha256(trace_id.encode("ascii")).digest()[:8]
+            return int.from_bytes(digest, "big") / float(2 ** 64)
+
+        self.assertLess(independent("f" * 32), 0.5)
+        self.assertGreaterEqual(independent("0" * 32), 0.5)
+        self.assertIs(otel.sampled("f" * 32, 0.5), True)
+        self.assertIs(otel.sampled("0" * 32, 0.5), False)
+        self.assertIs(otel.sampled(TRACE_ID, 1.0), True)
+        self.assertIs(otel.sampled(TRACE_ID, 0.0), False)
+
+        set_setting(self.conn, "otel.sample_ratio", "0.5")
+        self.conn.commit()
+        self._record_trace("f" * 32)
+        self._record_trace("0" * 32)
+        first = self._spans()
+        self.assertEqual(len([span for span in first if span["trace_id"] == "f" * 32]), 3)
+        self.assertEqual(
+            [span["name"] for span in first if span["trace_id"] == "0" * 32], ["run"]
+        )
+        self.assertEqual(obs.snapshot(self.conn).get(otel.SPANS_SAMPLED_OUT), 2.0)
+
+        self._record_trace("f" * 32)
+        self._record_trace("0" * 32)
+        second = self._spans()
+        self.assertEqual(len(second), 8)
+        self.assertEqual(
+            len([span for span in second if span["trace_id"] == "f" * 32]), 6
+        )
+        self.assertEqual(
+            [span["name"] for span in second if span["trace_id"] == "0" * 32],
+            ["run", "run"],
+        )
+        self.assertEqual(obs.snapshot(self.conn).get(otel.SPANS_SAMPLED_OUT), 4.0)
+
+    def test_cancelled_span_follows_sampling_while_error_survives(self):
+        set_setting(self.conn, "otel.sample_ratio", "0")
+        self.conn.commit()
+        with otel.span(
+            self.conn,
+            "run",
+            trace_id=TRACE_ID,
+            parent_span_id=None,
+            attributes={"run.id": "run-1"},
+        ):
+            with otel.span(self.conn, "step") as cancelled:
+                cancelled.finish(status="cancelled")
+            try:
+                with otel.span(
+                    self.conn, "tool", attributes={"tool.name": "note.write"}
+                ):
+                    raise ValueError("boom")
+            except ValueError:
+                pass
+
+        spans = self._spans()
+        self.assertEqual(len(spans), 2)
+        by_name = {span["name"]: span for span in spans}
+        self.assertEqual(sorted(by_name), ["run", "tool"])
+        self.assertEqual(by_name["tool"]["status"], "error")
+        self.assertEqual(by_name["tool"]["error_class"], "ValueError")
+        self.assertEqual(obs.snapshot(self.conn).get(otel.SPANS_RECORDED), 2.0)
+        self.assertEqual(obs.snapshot(self.conn).get(otel.SPANS_SAMPLED_OUT), 1.0)
+
+    def test_invalid_sample_ratio_refused_and_disabled_path_ignores_setting(self):
+        message = "otel.sample_ratio must be a number between 0 and 1"
+        for value in ("abc", "-0.1", "1.5", "nan", "inf", "-inf", ""):
+            set_setting(self.conn, "otel.sample_ratio", value)
+            self.conn.commit()
+            before = self._spans()
+            with self.assertRaisesRegex(
+                ValidationError, "^" + re.escape(message) + "$"
+            ):
+                with otel.span(
+                    self.conn, "run", trace_id=TRACE_ID, parent_span_id=None
+                ):
+                    pass
+            self.assertEqual(self._spans(), before)
+            with self.assertRaisesRegex(
+                ValidationError, "^" + re.escape(message) + "$"
+            ):
+                otel.status(self.conn)
+
+        for value in ("0", "1", "0.25", "0.5"):
+            set_setting(self.conn, "otel.sample_ratio", value)
+            self.conn.commit()
+            self.assertEqual(otel._sample_ratio(self.conn), float(value))
+
+        set_setting(self.conn, "otel.enabled", "false")
+        set_setting(self.conn, "otel.sample_ratio", "abc")
+        self.conn.commit()
+        before = obs.snapshot(self.conn).copy()
+        with mock.patch(
+            "daythread.otel._sample_ratio",
+            side_effect=AssertionError("ratio read while disabled"),
+        ):
+            with mock.patch(
+                "daythread.otel._new_span_id",
+                side_effect=AssertionError("span id allocated while disabled"),
+            ):
+                with otel.span(self.conn, "step", trace_id=TRACE_ID) as span:
+                    self.assertIsNone(span)
+        self.assertEqual(self._spans(), [])
+        self.assertEqual(obs.snapshot(self.conn), before)
+
+    def test_runtime_zero_ratio_keeps_run_root_and_counts_children_as_sampled_out(self):
+        set_setting(self.conn, "otel.sample_ratio", "0")
+        self.conn.commit()
+        run = self._run()
+        approved = runtime.approve(self.conn, self.home, run["id"])
+        self.assertEqual(approved["state"], "completed")
+
+        spans = self._spans()
+        self.assertEqual(len(spans), 1)
+        root = spans[0]
+        self.assertEqual(root["name"], "run")
+        self.assertIsNone(root["parent_span_id"])
+        self.assertEqual(root["attributes"]["run.id"], run["id"])
+        self.assertEqual(root["status"], "ok")
+        status = otel.status(self.conn)
+        self.assertEqual(status["otel.spans_recorded"], 1.0)
+        self.assertGreaterEqual(status["otel.spans_sampled_out"], 1.0)
+        self.assertTrue(ledger.verify_run(self.conn, run["id"])[0])
+        names = [span["name"] for span in spans]
+        for absent in ("step", "tool", "approval.wait", "policy.evaluate"):
+            self.assertNotIn(absent, names)
+
+        executed = self.conn.execute(
+            "SELECT payload FROM run_steps WHERE run_id = ? AND kind = 'executed'",
+            (run["id"],),
+        ).fetchone()
+        payload = json.loads(executed["payload"])
+        self.assertEqual(payload["trace_id"], run["trace_id"])
+        self.assertRegex(payload["span_id"], HEX16)
+
+    def test_cli_status_reports_sample_ratio_and_sampled_out_counter(self):
+        code, out, _ = self._cli("otel", "status", "--json")
+        self.assertEqual(code, 0)
+        document = json.loads(out)
+        self.assertEqual(document["sample_ratio"], 1.0)
+        self.assertEqual(document["otel.spans_sampled_out"], 0.0)
+        self.assertEqual(document["counters"][otel.SPANS_SAMPLED_OUT], 0.0)
+
+        set_setting(self.conn, "otel.sample_ratio", "0")
+        self.conn.commit()
+        with otel.span(
+            self.conn,
+            "run",
+            trace_id=TRACE_ID,
+            parent_span_id=None,
+            attributes={"run.id": "run-1"},
+        ):
+            with otel.span(self.conn, "step", attributes={"step.id": "s1"}):
+                pass
+
+        code, out, _ = self._cli("otel", "status", "--json")
+        self.assertEqual(code, 0)
+        document = json.loads(out)
+        self.assertEqual(document["sample_ratio"], 0.0)
+        self.assertEqual(document["otel.spans_sampled_out"], 1.0)
+        self.assertEqual(document["counters"][otel.SPANS_SAMPLED_OUT], 1.0)
+        code, out, _ = self._cli("otel", "status")
+        self.assertEqual(code, 0)
+        self.assertTrue(
+            any("otel.spans_sampled_out" in line for line in out.splitlines())
+        )
+
+        docs = (
+            Path(__file__).resolve().parents[1] / "docs" / "TRACING.md"
+        ).read_text(encoding="utf-8")
+        self.assertIn("## Sampling", docs)
+        self.assertIn("otel.sample_ratio", docs)
+        self.assertNotIn("Sampling, per-export headers", docs)
 
 
 class _FakeResponse:
