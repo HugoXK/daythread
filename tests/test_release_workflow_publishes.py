@@ -677,6 +677,11 @@ class VerifyStepTest(unittest.TestCase):
         self.assertIn("::warning::", result.stdout)
         self.assertIn("DAYTHREAD_SIGNING_KEY", result.stdout)
         self.assertIn("attestation", result.stdout)
+        self.assertIn(
+            "no Ed25519 manifest signature and no attestation.json",
+            result.stdout,
+        )
+        self.assertNotIn("carry no cryptographic provenance", result.stdout)
 
     def test_a_verifier_problem_fails_the_step(self):
         sandbox = Sandbox(py_exit=1)

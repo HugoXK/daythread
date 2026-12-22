@@ -130,7 +130,7 @@ jobs:
             python3 scripts/verify_release.py --dist dist
           else
             python3 scripts/verify_release.py --dist dist --allow-unsigned
-            echo "::warning::release built without DAYTHREAD_SIGNING_KEY: no manifest signature and no attestation, so these artifacts carry no cryptographic provenance"
+            echo "::warning::release built without DAYTHREAD_SIGNING_KEY: no Ed25519 manifest signature and no attestation.json were produced by the build job"
           fi
 
       - name: Reproducible wheel check
