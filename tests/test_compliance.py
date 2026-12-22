@@ -1589,3 +1589,154 @@ class RetentionProofTest(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertIn("error: older_than_days must be a non-negative integer", err)
         self.assertFalse(path.exists())
+
+
+class DpiaEgressUrlRedactionTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _settings(self, pairs):
+        for key, value in pairs:
+            set_setting(self.conn, key, value)
+        self.conn.commit()
+        return compliance.dpia(self.conn)["egress_points"]["settings"]
+
+    def test_dpia_redacts_url_userinfo_and_query_secrets(self):
+        self.assertEqual(
+            compliance._DPIA_URL_SETTINGS,
+            ("model.base_url", "audit.sink.endpoint", "otel.endpoint"),
+        )
+        settings = self._settings(
+            (
+                (
+                    "model.base_url",
+                    "https://alice:URLSECRET_9f2a@api.example.test/v1",
+                ),
+                (
+                    "audit.sink.endpoint",
+                    "https://siem.example.test/v1/logs"
+                    "?access_token=AUDITSECRET_4b7c&mode=live",
+                ),
+                (
+                    "otel.endpoint",
+                    "https://otel.example.test/v1/traces"
+                    "?api_key=OTELSECRET_3c8d#frag",
+                ),
+            )
+        )
+        self.assertEqual(
+            settings,
+            {
+                "model.base_url": "https://api.example.test/v1",
+                "audit.sink.endpoint": (
+                    "https://siem.example.test/v1/logs"
+                    "?access_token=REDACTED&mode=live"
+                ),
+                "otel.endpoint": (
+                    "https://otel.example.test/v1/traces?api_key=REDACTED"
+                ),
+            },
+        )
+
+    def test_dpia_url_allowlist_and_semicolon_separator(self):
+        settings = self._settings(
+            (
+                (
+                    "model.base_url",
+                    "https://host/path?key=SECRET_KEY_123&mode=live"
+                    "&version=2&api-version=2024-01",
+                ),
+                (
+                    "audit.sink.endpoint",
+                    "https://host/path?auth=SECRET_AUTH_123"
+                    "&access_key=SECRET_ACCESS_789",
+                ),
+                (
+                    "otel.endpoint",
+                    "https://host/path?mode=live;access_token=SECRET_SEMI_456",
+                ),
+            )
+        )
+        self.assertEqual(
+            settings["model.base_url"],
+            "https://host/path?key=REDACTED&mode=live&version=2"
+            "&api-version=2024-01",
+        )
+        self.assertEqual(
+            settings["audit.sink.endpoint"],
+            "https://host/path?auth=REDACTED&access_key=REDACTED",
+        )
+        self.assertEqual(
+            settings["otel.endpoint"],
+            "https://host/path?mode=live&access_token=REDACTED",
+        )
+
+    def test_dpia_url_helper_is_idempotent_and_fails_closed(self):
+        for value in (
+            "https://host/path",
+            "https://host/path?mode=live&version=2",
+        ):
+            self.assertEqual(
+                compliance._dpia_setting_value("model.base_url", value), value
+            )
+        for value in ("not a url", "https://", "//host/path"):
+            self.assertEqual(
+                compliance._dpia_setting_value("model.base_url", value),
+                "[invalid URL]",
+            )
+        self.assertEqual(
+            compliance._dpia_setting_value(
+                "model.base_url",
+                "https://host/path?api_key=SECRET#frag",
+            ),
+            "https://host/path?api_key=REDACTED",
+        )
+        self.assertEqual(
+            compliance._dpia_setting_value("otel.enabled", "true"), "true"
+        )
+        for value in (
+            "https://alice:URLSECRET_9f2a@api.example.test/v1",
+            "https://siem.example.test/v1/logs"
+            "?access_token=AUDITSECRET_4b7c&mode=live",
+            "https://otel.example.test/v1/traces"
+            "?api_key=OTELSECRET_3c8d#frag",
+            "https://host/path?mode=live;access_token=SECRET_SEMI_456",
+            "https://host/path?mode=live&version=2",
+            "not a url",
+            "[invalid URL]",
+        ):
+            once = compliance._dpia_setting_value("model.base_url", value)
+            self.assertEqual(
+                compliance._dpia_setting_value("model.base_url", once), once
+            )
+
+    def test_dpia_document_never_contains_url_secrets(self):
+        self._settings(
+            (
+                (
+                    "model.base_url",
+                    "https://alice:URLSECRET_9f2a@api.example.test/v1",
+                ),
+                (
+                    "audit.sink.endpoint",
+                    "https://siem.example.test/v1/logs"
+                    "?access_token=AUDITSECRET_4b7c&mode=live",
+                ),
+                (
+                    "otel.endpoint",
+                    "https://otel.example.test/v1/traces"
+                    "?api_key=OTELSECRET_3c8d#frag",
+                ),
+            )
+        )
+        rendered = json.dumps(compliance.dpia(self.conn))
+        for secret in ("URLSECRET_9f2a", "AUDITSECRET_4b7c", "OTELSECRET_3c8d"):
+            self.assertNotIn(secret, rendered)
+        self.assertIn("https://api.example.test/v1", rendered)

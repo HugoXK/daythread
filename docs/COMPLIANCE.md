@@ -70,7 +70,11 @@ The payload has exactly eight top-level fields: `format`
 `table.column` names), `taint_sources` (the known entity types and observed
 counts by `entity_type`/`taint`, with no entity or source-event ids),
 `egress_points` (fixed non-sensitive egress settings plus connector, webhook
-and MCP ids/status only; no command, args, env or secret values),
+and MCP ids/status only; no command, args, env or secret values; URL-valued
+settings `model.base_url`, `audit.sink.endpoint`, and `otel.endpoint` drop
+userinfo and fragments, render malformed or hostless URLs as `[invalid URL]`,
+split query parameters on `&` and `;`, keep only `mode`, `version`, and
+`api-version` values, and replace every other query value with `REDACTED`),
 `mitigations` (the control list in `_controls()` order) and `review`.
 `dpia()` reads the inventory in one call, so an unclassified table or column
 fails closed with `UnclassifiedSchemaError` before any output is written.
