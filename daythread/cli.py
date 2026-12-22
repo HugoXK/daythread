@@ -1714,6 +1714,14 @@ def build_parser() -> argparse.ArgumentParser:
     compliance_dsar.add_argument(
         "--sla-days", type=int, default=compliance.DEFAULT_DSAR_SLA_DAYS
     )
+    compliance_retention = compliance_sub.add_parser(
+        "retention", help="prune with a retention proof and verify one"
+    )
+    compliance_retention.add_argument("--older-than", type=int, default=None)
+    compliance_retention.add_argument("--keep-runs", type=int, default=None)
+    compliance_retention.add_argument("--out", default=None)
+    compliance_retention.add_argument("--verify", default=None)
+    _json_option(compliance_retention)
 
     maint = sub.add_parser("maintenance", help="retention and database housekeeping")
     maint_sub = maint.add_subparsers(dest="maintenance_cmd", required=True)
@@ -2766,6 +2774,44 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
                 )
             if report["overdue"]:
                 args.exit_code = 1
+        elif args.compliance_cmd == "retention":
+            if args.verify is not None:
+                if (
+                    args.older_than is not None
+                    or args.keep_runs is not None
+                    or args.out is not None
+                ):
+                    raise ValidationError(
+                        "--verify cannot be combined with prune options"
+                    )
+                result = compliance.verify_retention_proof(
+                    conn, Path(args.verify).expanduser()
+                )
+                if args.as_json:
+                    _print_json(result)
+                else:
+                    print(
+                        "retention proof OK: removed {} rows, audit {}".format(
+                            result["removed_total"], result["audit_id"]
+                        )
+                    )
+            else:
+                proof = compliance.run_retention(
+                    conn,
+                    home,
+                    older_than_days=90 if args.older_than is None else args.older_than,
+                    keep_recent_runs=200 if args.keep_runs is None else args.keep_runs,
+                    out=args.out,
+                )
+                if args.as_json:
+                    _print_json(proof)
+                else:
+                    path = compliance.retention_proof_path(home, args.out)
+                    print(
+                        "retention proof written to {} (removed {} rows, audit {})".format(
+                            path, proof["removed_total"], proof["audit_id"]
+                        )
+                    )
         elif args.compliance_cmd == "inventory":
             out = (
                 Path(args.out).expanduser()

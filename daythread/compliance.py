@@ -11,8 +11,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from . import __version__, connector_trust, crypto, maintenance, migrations, policy, taint
-from .db import utc_now
+from . import __version__, connector_trust, crypto, maintenance, migrations, obs, policy, taint
+from .db import canonical, utc_now
 from .errors import ValidationError
 from .syncops import SYNCABLE_TABLES
 
@@ -25,6 +25,9 @@ DPIA_FORMAT = "daythread.compliance.dpia.v1"
 DSAR_FORMAT = "daythread.compliance.dsar.v1"
 DSAR_KINDS = ("export", "delete")
 DEFAULT_DSAR_SLA_DAYS = 30
+
+RETAIN_FORMAT = "daythread.compliance.retention.v1"
+RETENTION_PROOF_FILE = "compliance-retention-proof.json"
 
 _DPIA_EGRESS_SETTINGS = (
     "model.egress",
@@ -1183,4 +1186,151 @@ def dsar(
         "overdue": overdue,
         "overdue_seconds": overdue_seconds,
         "elapsed_seconds": elapsed_seconds,
+    }
+
+
+def retention_proof_path(home: Path, out: Any = None) -> Path:
+    """Where a retention proof lives: ``out`` when given, else under home."""
+    if out is not None:
+        return Path(out).expanduser()
+    return Path(home) / RETENTION_PROOF_FILE
+
+
+def _retention_count(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
+
+
+def run_retention(
+    conn: sqlite3.Connection,
+    home: Path,
+    *,
+    older_than_days: Any = 90,
+    keep_recent_runs: Any = 200,
+    out: Any = None,
+    now: Optional[datetime] = None,
+) -> Dict[str, Any]:
+    """Prune, record one audit row and write the matching 0600 proof.
+
+    The prune policy is exactly ``maintenance.prune``.  This wrapper only
+    normalizes its per-table counts, anchors them in the audit chain and
+    writes the latest proof document.
+    """
+    if not _retention_count(older_than_days):
+        raise ValidationError("older_than_days must be a non-negative integer")
+    if not _retention_count(keep_recent_runs):
+        raise ValidationError("keep_recent_runs must be a non-negative integer")
+    raw = maintenance.prune(
+        conn,
+        older_than_days=older_than_days,
+        keep_recent_runs=keep_recent_runs,
+        now=now,
+    )
+    removed = {
+        table: int(count)
+        for table, count in sorted(raw.items())
+        if int(count) > 0
+    }
+    removed_total = sum(removed.values())
+    audit_id = obs.audit(
+        conn,
+        "compliance.retention",
+        actor="user",
+        detail={
+            "older_than_days": older_than_days,
+            "keep_recent_runs": keep_recent_runs,
+            "removed": removed,
+            "removed_total": removed_total,
+        },
+    )
+    proof: Dict[str, Any] = {
+        "format": RETAIN_FORMAT,
+        "generated_at": utc_now(),
+        "older_than_days": older_than_days,
+        "keep_recent_runs": keep_recent_runs,
+        "removed": removed,
+        "removed_total": removed_total,
+        "audit_id": audit_id,
+    }
+    proof["digest"] = _sha256_hex(
+        canonical(proof).encode("utf-8")
+    )
+    path = retention_proof_path(home, out)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        proof, ensure_ascii=False, indent=2, sort_keys=True
+    ).encode("utf-8")
+    _write_private(path, payload)
+    return proof
+
+
+def verify_retention_proof(
+    conn: sqlite3.Connection, path: Any
+) -> Dict[str, Any]:
+    """Verify one retention proof and its audit-chain anchor, read-only."""
+    path = Path(path).expanduser()
+    raw = _read_regular(path)
+    if raw is None:
+        raise ValidationError("retention proof cannot be read: {}".format(path))
+    try:
+        proof = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        raise ValidationError("retention proof is malformed") from None
+    keys = {
+        "format", "generated_at", "older_than_days", "keep_recent_runs",
+        "removed", "removed_total", "audit_id", "digest",
+    }
+    if not isinstance(proof, dict) or set(proof) != keys:
+        raise ValidationError("retention proof is malformed")
+    removed = proof["removed"]
+    if (
+        not isinstance(proof["format"], str)
+        or not isinstance(proof["generated_at"], str)
+        or not _retention_count(proof["older_than_days"])
+        or not _retention_count(proof["keep_recent_runs"])
+        or not isinstance(removed, dict)
+        or any(
+            not isinstance(table, str)
+            or not table
+            or not _retention_count(count)
+            for table, count in removed.items()
+        )
+        or not _retention_count(proof["removed_total"])
+        or not _is_lower_hex(proof["audit_id"], 32)
+        or not _is_lower_hex(proof["digest"], 64)
+    ):
+        raise ValidationError("retention proof is malformed")
+    if proof["format"] != RETAIN_FORMAT:
+        raise ValidationError("retention proof format mismatch")
+    digest_input = {key: value for key, value in proof.items() if key != "digest"}
+    expected = _sha256_hex(canonical(digest_input).encode("utf-8"))
+    if proof["digest"] != expected:
+        raise ValidationError("retention proof digest mismatch")
+    if proof["removed_total"] != sum(removed.values()):
+        raise ValidationError("retention proof is malformed")
+    row = conn.execute(
+        "SELECT id, action, detail FROM audit WHERE id = ?",
+        (proof["audit_id"],),
+    ).fetchone()
+    if row is None:
+        raise ValidationError("retention proof audit record missing")
+    expected_detail = {
+        key: proof[key]
+        for key in ("older_than_days", "keep_recent_runs", "removed", "removed_total")
+    }
+    try:
+        detail = json.loads(row["detail"])
+    except (TypeError, json.JSONDecodeError):
+        detail = None
+    if row["action"] != "compliance.retention" or detail != expected_detail:
+        raise ValidationError("retention proof audit record mismatch")
+    chain = obs.verify_audit(conn)
+    if not chain.get("ok") or chain.get("checkpoint_errors"):
+        raise ValidationError("retention proof audit chain invalid")
+    return {
+        "ok": True,
+        "format": RETAIN_FORMAT,
+        "removed_total": proof["removed_total"],
+        "audit_id": proof["audit_id"],
+        "older_than_days": proof["older_than_days"],
+        "keep_recent_runs": proof["keep_recent_runs"],
     }
