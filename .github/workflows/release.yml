@@ -321,6 +321,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           SIGNED: ${{ needs.build.outputs.signed }}
+          PROVENANCE_RESULT: ${{ needs.provenance.result }}
+          SIGN_RESULT: ${{ needs.sign.result }}
         run: |
           set -euo pipefail
           shopt -s nullglob
@@ -331,7 +333,11 @@ jobs:
           fi
           notes=()
           if [ "$SIGNED" != "true" ]; then
-            printf '%s\n' "UNSIGNED — built without DAYTHREAD_SIGNING_KEY; cryptographic provenance (attestation) is not available for this release." > release-notes.md
+            if [ "${PROVENANCE_RESULT:-}" = success ] && [ "${SIGN_RESULT:-}" = success ]; then
+              printf '%s\n' "UNSIGNED — built without DAYTHREAD_SIGNING_KEY; no Ed25519 manifest signature and no attestation.json were produced. The generator provenance daythread.intoto.jsonl and its cosign bundle daythread.intoto.jsonl.sigstore.json are attached." > release-notes.md
+            else
+              printf '%s\n' "UNSIGNED — built without DAYTHREAD_SIGNING_KEY; no Ed25519 manifest signature and no attestation.json were produced. The generator provenance or its cosign bundle is missing from this release." > release-notes.md
+            fi
             notes=(--notes-file release-notes.md)
           fi
           # `--repo` is not decoration: outside a clone `gh` has no repository
