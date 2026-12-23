@@ -223,6 +223,25 @@ class CanaryRuntimeTest(unittest.TestCase):
         self.assertNotIn(token, json.dumps(item))
         self.assertEqual(item["outbound"]["value"], "[REDACTED:canary]")
 
+    def test_canary_redaction_failure_hides_the_field(self):
+        set_setting(self.conn, canary.MODE_SETTING, "block")
+        token = PREFIX + "0" * 32
+        set_setting(self.conn, canary.TOKEN_SETTING, token)
+        with mock.patch(
+            "daythread.runtime.canary.find", side_effect=RuntimeError("boom")
+        ):
+            cleaned = runtime._redact_canary_fields(
+                self.conn, {"preview": "x"}, ("preview",)
+            )
+        self.assertEqual(cleaned, {"preview": None})
+        with mock.patch(
+            "daythread.runtime.dlp.redact", side_effect=RuntimeError("boom")
+        ):
+            cleaned = runtime._redact_canary_fields(
+                self.conn, {"preview": "x" + token}, ("preview",)
+            )
+        self.assertEqual(cleaned, {"preview": None})
+
     def test_canary_survives_output_policy_off(self):
         set_setting(self.conn, canary.MODE_SETTING, "block")
         set_setting(self.conn, "guardrails.output.mode", "off")
