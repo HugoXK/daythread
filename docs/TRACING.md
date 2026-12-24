@@ -55,8 +55,8 @@ families, are:
   `connector.id` and `connector.action`; arguments and results are never
   attributes.
 - `webhook.ingest`: one per accepted `webhook.ingest` call, with
-  `webhook.source`; the span opens after source validation, so an invalid
-  source raises before any span row.
+  `webhook.source`; the span opens after source validation and the duplicate
+  lookup, so an invalid source or a duplicate call writes no span row.
 - `sync.push`/`sync.pull`: one per backup relay `sync.push` or `sync.pull`
   call, with `sync.direction` set to `push` or `pull`; relay URLs and tokens
   are never attributes. CLI calls normally run without an active span, so these
