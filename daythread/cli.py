@@ -1431,6 +1431,10 @@ def build_parser() -> argparse.ArgumentParser:
     _json_option(otel_enable)
     otel_disable = otel_sub.add_parser("disable", help="disable local tracing")
     _json_option(otel_disable)
+    otel_test = otel_sub.add_parser(
+        "test", help="send a synthetic span to a loopback fake collector"
+    )
+    _json_option(otel_test)
     otel_trace = otel_sub.add_parser(
         "trace", help="print the span tree recorded for a run"
     )
@@ -2655,7 +2659,7 @@ def _dispatch(args: argparse.Namespace, conn, home: Path, db_path: Path) -> None
     elif cmd == "metrics":
         _print_json(obs.snapshot(conn))
     elif cmd == "otel":
-        _otel(args, conn)
+        _otel(args, conn, home)
     elif cmd == "audit":
         if getattr(args, "verify", False):
             _audit_verify(args, conn)
@@ -4054,7 +4058,7 @@ def _verify_ledger_proof(args: argparse.Namespace, conn, anchor_file: Path) -> N
         )
 
 
-def _otel(args: argparse.Namespace, conn) -> None:
+def _otel(args: argparse.Namespace, conn, home: Path) -> None:
     command = args.otel_cmd
     if command in ("enable", "disable"):
         if command == "enable":
@@ -4078,6 +4082,22 @@ def _otel(args: argparse.Namespace, conn) -> None:
         print("max_attribute_value: {}".format(document["max_attribute_value"]))
         for name, value in sorted(document["counters"].items()):
             print("{}: {}".format(name, value))
+        return
+    if command == "test":
+        result = otel.self_test(conn, home=home)
+        if getattr(args, "as_json", False):
+            _print_json(result)
+        elif result["ok"]:
+            print(
+                "otel test OK: {} ({} span, {} bytes)".format(
+                    result["endpoint"], result["spans"], result["bytes"]
+                )
+            )
+        else:
+            reason = result["refused"] or result["error"] or result["status"]
+            print("otel test failed: {}".format(reason), file=sys.stderr)
+        if not result["ok"]:
+            args.exit_code = 1
         return
 
     document = otel.trace(conn, args.run_id)

@@ -10,15 +10,19 @@ from __future__ import annotations
 import asyncio
 import contextvars
 import hashlib
+import http.server
 import json
 import math
 import os
+import re
 import sqlite3
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import replace
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import controls, dlp, ledger, net, obs
@@ -180,6 +184,7 @@ def status(conn: sqlite3.Connection) -> Dict[str, Any]:
         "otel.export_failures": counters[EXPORT_FAILURES],
         "otel.buffer_dropped": counters[BUFFER_DROPPED],
         "otel.export_ms": counters[EXPORT_MS],
+        "headers": _headers_summary(conn),
         "export": _export_status(conn),
     }
 
@@ -241,6 +246,104 @@ def _token(conn: sqlite3.Connection) -> str:
     if env:
         return env
     return (get_setting(conn, "otel.token", "") or "").strip()
+
+
+HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+RESERVED_HEADERS = frozenset(
+    {
+        "authorization",
+        "content-type",
+        "content-length",
+        "host",
+        "transfer-encoding",
+        "connection",
+    }
+)
+
+
+def _header_specs(conn: sqlite3.Connection) -> List[tuple[str, str]]:
+    """Parse and validate otel.headers without resolving vault references."""
+    raw = get_setting(conn, "otel.headers", "")
+    if raw is None or not str(raw).strip():
+        return []
+    message = "otel.headers is invalid"
+    try:
+        parsed = json.loads(str(raw))
+    except (TypeError, ValueError):
+        raise ValidationError(
+            "otel.headers must be a JSON object of header names to string values"
+        ) from None
+    if not isinstance(parsed, dict):
+        raise ValidationError(
+            "otel.headers must be a JSON object of header names to string values"
+        )
+    if len(parsed) > 16:
+        raise ValidationError("otel.headers has too many entries")
+    specs: List[tuple[str, str]] = []
+    seen = set()
+    for name, value in parsed.items():
+        if not isinstance(name, str) or not HEADER_NAME_RE.fullmatch(name):
+            raise ValidationError(message)
+        if not isinstance(value, str):
+            raise ValidationError(
+                "otel.headers must be a JSON object of header names to string values"
+            )
+        if len(value) > 1024:
+            raise ValidationError(message)
+        lowered = name.lower()
+        if lowered in seen:
+            raise ValidationError(message)
+        if lowered in RESERVED_HEADERS:
+            raise ValidationError(
+                "otel.headers may not set reserved header {}".format(lowered)
+            )
+        seen.add(lowered)
+        specs.append((name, value))
+    return specs
+
+
+def _headers_summary(conn: sqlite3.Connection) -> Dict[str, Any]:
+    raw = get_setting(conn, "otel.headers", "")
+    if raw is None or not str(raw).strip():
+        return {"configured": False, "names": []}
+    try:
+        specs = _header_specs(conn)
+    except ValidationError:
+        return {"configured": True, "names": []}
+    return {"configured": True, "names": sorted(name for name, _ in specs)}
+
+
+def export_headers(
+    conn: sqlite3.Connection, home: Optional[Path] = None
+) -> Dict[str, str]:
+    """Build the extra request headers, resolving vault references at send time."""
+    headers: Dict[str, str] = {}
+    for name, value in _header_specs(conn):
+        if value.startswith("secret:"):
+            if home is None:
+                raise ValidationError(
+                    "otel.headers secret reference requires a home directory"
+                )
+            vault_name = value[len("secret:") :]
+            from .crypto import SecretVault
+
+            try:
+                resolved = SecretVault(conn, Path(home)).get(vault_name)
+            except KeyError:
+                raise ValidationError(
+                    "otel.headers secret is missing: {}".format(vault_name)
+                ) from None
+            if resolved is None:
+                raise ValidationError(
+                    "otel.headers secret is missing: {}".format(vault_name)
+                )
+            headers[name] = resolved
+        else:
+            headers[name] = value
+    token = _token(conn)
+    if token:
+        headers["Authorization"] = "Bearer {}".format(token)
+    return headers
 
 
 def _bounded_int(conn: sqlite3.Connection, key: str, default: int, low: int, high: int) -> int:
@@ -320,6 +423,7 @@ def _policy(conn: sqlite3.Connection):
 def validate(conn: sqlite3.Connection) -> Dict[str, Any]:
     """Validate settings and URL policy without opening a socket."""
     cfg = config(conn)
+    _header_specs(conn)
     if cfg["enabled"]:
         _endpoint(conn)
     return cfg
@@ -459,15 +563,14 @@ def _send(
     rows: List[Dict[str, Any]],
     cfg: Dict[str, Any],
     opener,
+    home: Optional[Path] = None,
 ) -> None:
     spans = [json_load(row["payload"]) for row in rows]
     body = json.dumps(
         otlp_payload(conn, spans), sort_keys=True, separators=(",", ":")
     ).encode("utf-8")
-    headers = {"Content-Type": "application/json"}
-    token = _token(conn)
-    if token:
-        headers["Authorization"] = "Bearer {}".format(token)
+    headers = export_headers(conn, home)
+    headers["Content-Type"] = "application/json"
     request = urllib.request.Request(
         cfg["endpoint"], data=body, headers=headers, method="POST"
     )
@@ -489,7 +592,9 @@ def _send(
             response.close()
 
 
-def flush(conn: sqlite3.Connection, *, opener=None) -> Dict[str, Any]:
+def flush(
+    conn: sqlite3.Connection, *, opener=None, home: Optional[Path] = None
+) -> Dict[str, Any]:
     """Export the next bounded batch; failures and refusals never raise."""
     result: Dict[str, Any] = {
         "enabled": False,
@@ -527,7 +632,7 @@ def flush(conn: sqlite3.Connection, *, opener=None) -> Dict[str, Any]:
             return result
         started = time.perf_counter()
         try:
-            _send(conn, rows, cfg, opener)
+            _send(conn, rows, cfg, opener, home)
         except Exception as exc:  # noqa: BLE001 - one failed send is isolated
             elapsed = round((time.perf_counter() - started) * 1000.0, 3)
             result["export_ms"] = elapsed
@@ -549,6 +654,148 @@ def flush(conn: sqlite3.Connection, *, opener=None) -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001 - a flush must not break the caller
         result["error"] = exc.__class__.__name__
         _record_failure(conn, exc)
+    return result
+
+
+def _self_test_behavior() -> str:
+    """Collector behavior hook used by the loopback self-test tests."""
+    return "ok"
+
+
+class _SelfTestHandler(http.server.BaseHTTPRequestHandler):
+    def do_POST(self) -> None:  # noqa: N802 - http.server uses the name
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except (TypeError, ValueError):
+            length = 0
+        body = self.rfile.read(length)
+        behavior = getattr(self.server, "behavior", "ok")
+        if behavior == "mismatch":
+            self.server.received.append(b'{"resourceSpans": []}')
+        else:
+            self.server.received.append(body)
+        status = 500 if behavior == "500" else 200
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
+
+
+def self_test(
+    conn: sqlite3.Connection,
+    *,
+    home: Optional[Path] = None,
+    timeout: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Prove the payload/header transport against a loopback fake collector."""
+    result: Dict[str, Any] = {
+        "ok": False,
+        "endpoint": None,
+        "status": None,
+        "bytes": 0,
+        "spans": 0,
+        "error": None,
+        "refused": None,
+    }
+    refused = _refuse_reason(conn)
+    if refused is not None:
+        result["refused"] = refused
+        return result
+    server = None
+    thread = None
+    try:
+        if timeout is None:
+            timeout = _export_timeout(conn)
+        headers = export_headers(conn, home)
+        start_ns = time.time_ns()
+        end_ns = time.time_ns()
+        if end_ns < start_ns:
+            end_ns = start_ns
+        probe = {
+            "trace_id": os.urandom(16).hex(),
+            "span_id": os.urandom(8).hex(),
+            "parent_span_id": None,
+            "name": "run",
+            "start_ns": start_ns,
+            "end_ns": end_ns,
+            "status": "ok",
+            "error_class": None,
+            "attributes": {"run.id": "otel-test"},
+        }
+        body = json.dumps(
+            otlp_payload(conn, [probe]),
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode("utf-8")
+        result["bytes"] = len(body)
+        server = http.server.HTTPServer(("127.0.0.1", 0), _SelfTestHandler)
+        server.behavior = _self_test_behavior()
+        server.received = []
+        port = server.server_address[1]
+        endpoint = "http://127.0.0.1:{}/v1/traces".format(port)
+        result["endpoint"] = endpoint
+        worker = threading.Thread(
+            target=server.serve_forever, name="otel-self-test", daemon=True
+        )
+        worker.start()
+        thread = worker
+        request = urllib.request.Request(
+            endpoint,
+            data=body,
+            headers=dict(headers, **{"Content-Type": "application/json"}),
+            method="POST",
+        )
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        try:
+            response = opener.open(request, timeout=float(timeout))
+        except urllib.error.HTTPError as exc:
+            result["status"] = int(exc.code)
+            result["error"] = exc.__class__.__name__
+            if hasattr(exc, "close"):
+                exc.close()
+            return result
+        status = int(getattr(response, "status", 200))
+        result["status"] = status
+        try:
+            if hasattr(response, "read"):
+                response.read()
+        finally:
+            if hasattr(response, "close"):
+                response.close()
+        if status >= 400:
+            result["error"] = "HTTPError"
+            return result
+        if not server.received:
+            result["error"] = "payload_mismatch"
+            return result
+        try:
+            document = json.loads(server.received[-1])
+            spans = document["resourceSpans"][0]["scopeSpans"][0]["spans"]
+        except (KeyError, IndexError, TypeError, ValueError):
+            result["error"] = "payload_mismatch"
+            return result
+        if (
+            isinstance(spans, list)
+            and len(spans) == 1
+            and isinstance(spans[0], dict)
+            and spans[0].get("spanId") == probe["span_id"]
+            and spans[0].get("traceId") == probe["trace_id"]
+        ):
+            result["spans"] = 1
+            result["ok"] = True
+        else:
+            result["error"] = "payload_mismatch"
+    except Exception as exc:  # noqa: BLE001 - self-test reports, never raises
+        result["error"] = exc.__class__.__name__
+    finally:
+        if server is not None:
+            if thread is not None:
+                server.shutdown()
+                thread.join(timeout=1.0)
+            server.server_close()
     return result
 
 

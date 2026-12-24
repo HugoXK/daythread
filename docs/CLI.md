@@ -3294,6 +3294,7 @@ dt otel status [--json]
 dt otel enable
 dt otel disable
 dt otel trace <run_id> [--json]
+dt otel test [--json]
 ```
 
 Tracing is off by default. `status` prints the enabled flag, service name,
@@ -3309,9 +3310,15 @@ durations, status and allowlisted attributes only. A run with no spans exits 0
 and prints `no spans recorded`; an unknown run id exits non-zero. `--json`
 emits the same tree as a JSON document.
 
-No span leaves the machine: slice 1 has no exporter, endpoint, sampling or
-network egress. See [TRACING.md](TRACING.md) for the span model, redaction and
-disabled-mode guarantees.
+Export is opt-in and has no background export; a span leaves the machine only
+when `flush` or `dt otel test` is called. `dt otel test` posts one synthetic
+span to a loopback fake collector, ignores `otel.endpoint`, and prints its
+seven-key JSON result with `--json`: `ok`, `endpoint`, `status`, `bytes`,
+`spans`, `error` and `refused`. It exits 0 only when `ok` is true; failures
+exit 1 and, without `--json`, print `otel test failed: ...` on stderr.
+`dt otel status` reports configured header names, never values or tokens. See
+[TRACING.md](TRACING.md) for the span model, redaction, export and disabled-mode
+guarantees.
 
 ## Maintenance
 

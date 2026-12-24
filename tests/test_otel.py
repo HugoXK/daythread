@@ -7,13 +7,14 @@ import io
 import json
 import os
 import re
+import socket
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from daythread import cli, compliance, controls, ledger, obs, otel, runtime
+from daythread import cli, compliance, controls, crypto, ledger, obs, otel, runtime
 from daythread.db import canonical, connect, init_db, set_setting
 from daythread.errors import EgressDenied, ValidationError
 
@@ -968,6 +969,375 @@ class OtelExportTest(unittest.TestCase):
             set_setting(self.conn, "otel." + key, good)
             self.conn.commit()
         self.assertEqual(len(opener.requests), 0)
+
+
+class OtelHeadersTest(unittest.TestCase):
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "crypto extra not installed")
+    def test_headers_parse_validate_and_resolve_secrets(self):
+        with mock.patch.dict(os.environ, {"DAYTHREAD_OTEL_TOKEN": ""}):
+            tmp = tempfile.TemporaryDirectory()
+            self.addCleanup(tmp.cleanup)
+            home = Path(tmp.name)
+            conn = connect(home / "daythread.db")
+            init_db(conn)
+            self.addCleanup(conn.close)
+            set_setting(conn, "otel.enabled", "true")
+            conn.commit()
+            self._headers(conn, None)
+            self.assertEqual(otel.export_headers(conn), {})
+            self.assertEqual(
+                otel.status(conn)["headers"], {"configured": False, "names": []}
+            )
+            self._headers(conn, "")
+            self.assertEqual(otel.export_headers(conn), {})
+
+            self._headers(conn, json.dumps({"X-Acme-Tenant": "acme"}))
+            self.assertEqual(
+                otel.export_headers(conn), {"X-Acme-Tenant": "acme"}
+            )
+            self.assertEqual(
+                otel.status(conn)["headers"],
+                {"configured": True, "names": ["X-Acme-Tenant"]},
+            )
+            self._headers(conn, json.dumps({"Z-Header": "z", "A-Header": "a"}))
+            self.assertEqual(
+                otel.status(conn)["headers"],
+                {"configured": True, "names": ["A-Header", "Z-Header"]},
+            )
+
+            vault = crypto.SecretVault(conn, home)
+            vault.set("otel.acme.key", "s3cret")
+            self._headers(
+                conn, json.dumps({"X-Acme-Tenant": "secret:otel.acme.key"})
+            )
+            self.assertEqual(
+                otel.export_headers(conn, home),
+                {"X-Acme-Tenant": "s3cret"},
+            )
+            self.assertNotIn("s3cret", json.dumps(otel.status(conn)))
+            self.assertIsInstance(otel.validate(conn), dict)
+            with self.assertRaises(ValidationError) as ctx:
+                otel.export_headers(conn)
+            self.assertIn("requires a home directory", str(ctx.exception))
+            self.assertNotIn("s3cret", str(ctx.exception))
+
+            self._headers(conn, json.dumps({"X-Acme-Tenant": "secret:otel.missing"}))
+            with self.assertRaises(ValidationError) as ctx:
+                otel.export_headers(conn, home)
+            self.assertEqual(
+                str(ctx.exception),
+                "otel.headers secret is missing: otel.missing",
+            )
+
+            invalid = [
+                ("{not json", "otel.headers must be a JSON object"),
+                ('["x"]', "otel.headers must be a JSON object"),
+                ('{"X": 1}', "otel.headers must be a JSON object"),
+                (json.dumps({"X_Bad": "topsecret"}), "otel.headers is invalid"),
+                (json.dumps({"X" * 65: "topsecret"}), "otel.headers is invalid"),
+                (
+                    json.dumps({"H" + str(i): "x" for i in range(17)}),
+                    "otel.headers has too many entries",
+                ),
+                (
+                    json.dumps({"X": "topsecret" * 200}),
+                    "otel.headers is invalid",
+                ),
+                (
+                    json.dumps({"X-Acme": "one", "x-acme": "two"}),
+                    "otel.headers is invalid",
+                ),
+            ]
+            for raw, expected in invalid:
+                with self.subTest(raw=raw[:80]):
+                    self._headers(conn, raw)
+                    with self.assertRaises(ValidationError) as ctx:
+                        otel.export_headers(conn)
+                    self.assertIn(expected, str(ctx.exception))
+                    self.assertNotIn("topsecret", str(ctx.exception))
+            for name in (
+                "Authorization",
+                "Content-Type",
+                "Content-Length",
+                "Host",
+                "Transfer-Encoding",
+                "Connection",
+            ):
+                with self.subTest(header=name):
+                    self._headers(conn, json.dumps({name: "reserved-value"}))
+                    with self.assertRaises(ValidationError) as ctx:
+                        otel.export_headers(conn)
+                    self.assertEqual(
+                        str(ctx.exception),
+                        "otel.headers may not set reserved header {}".format(
+                            name.lower()
+                        ),
+                    )
+                    self.assertNotIn("reserved-value", str(ctx.exception))
+
+    @staticmethod
+    def _headers(conn, raw):
+        if raw is None:
+            conn.execute("DELETE FROM settings WHERE key = 'otel.headers'")
+        else:
+            set_setting(conn, "otel.headers", raw)
+        conn.commit()
+
+    def test_flush_sends_configured_headers_without_leaking_values(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        conn = connect(home / "daythread.db")
+        self.addCleanup(conn.close)
+        init_db(conn)
+        token = "otel-token-761"
+        set_setting(conn, "otel.enabled", "true")
+        set_setting(conn, "otel.endpoint", "https://collector.example.test/v1/traces")
+        set_setting(conn, "otel.allow_hosts", "collector.example.test")
+        set_setting(conn, "otel.token", token)
+        self._headers(conn, json.dumps({"X-Acme-Tenant": "acme"}))
+        conn.commit()
+        with mock.patch.dict(os.environ, {"DAYTHREAD_OTEL_TOKEN": ""}):
+            with otel.span(
+                conn,
+                "run",
+                trace_id=TRACE_ID,
+                parent_span_id=None,
+                attributes={"run.id": "run-1"},
+            ):
+                pass
+            opener = _Opener(_FakeResponse(200))
+            result = otel.flush(conn, opener=opener, home=home)
+            status = otel.status(conn)
+            # The JSON status command runs in a separate connection.
+            code, out, err = self._run_cli(home, "otel", "status", "--json")
+            human_code, human_out, human_err = self._run_cli(
+                home, "otel", "status"
+            )
+        self.assertEqual(result["exported"], 1)
+        request = opener.requests[0]
+        self.assertEqual(request.get_header("Content-type"), "application/json")
+        self.assertEqual(request.get_header("X-acme-tenant"), "acme")
+        self.assertEqual(request.get_header("Authorization"), "Bearer " + token)
+        self.assertNotIn("acme", json.dumps(result))
+        self.assertNotIn(token, json.dumps(result))
+        self.assertNotIn("acme", json.dumps(status))
+        self.assertNotIn(token, json.dumps(status))
+        self.assertNotIn("acme", out)
+        self.assertNotIn(token, out)
+        self.assertNotIn("acme", human_out)
+        self.assertNotIn(token, human_out)
+        self.assertEqual((code, human_code), (0, 0))
+        self.assertEqual(otel.export_headers(conn, home)["X-Acme-Tenant"], "acme")
+
+        before = otel.status(conn)["otel.export_failures"]
+        cursor = result["cursor"]
+        self._headers(conn, json.dumps({"X-Secret": "secret:otel.acme.key"}))
+        with mock.patch.dict(os.environ, {"DAYTHREAD_OTEL_TOKEN": ""}):
+            with otel.span(
+                conn,
+                "run",
+                trace_id=TRACE_ID,
+                parent_span_id=None,
+                attributes={"run.id": "run-2"},
+            ):
+                pass
+            no_socket = _Opener()
+            failed = otel.flush(conn, opener=no_socket, home=None)
+        self.assertEqual(failed["error"], "ValidationError")
+        self.assertEqual(failed["cursor"], cursor)
+        self.assertEqual(no_socket.requests, [])
+        self.assertEqual(otel.status(conn)["otel.export_failures"], before + 1)
+        self.assertNotIn("secret:otel.acme.key", json.dumps(failed))
+        self.assertNotIn("s3cret", json.dumps(failed))
+
+    def _run_cli(self, home, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--home", str(home)] + list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+
+class OtelSelfTestTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        set_setting(self.conn, "otel.enabled", "false")
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _cli(self, *argv):
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--home", str(self.home)] + list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def _counts(self):
+        return {
+            table: self.conn.execute(
+                "SELECT COUNT(*) FROM {}".format(table)
+            ).fetchone()[0]
+            for table in ("events", "metrics", "audit", "settings")
+        }
+
+    def test_self_test_uses_loopback_collector_and_writes_nothing(self):
+        self.assertIsNone(
+            self.conn.execute(
+                "SELECT value FROM settings WHERE key = 'otel.endpoint'"
+            ).fetchone()
+        )
+        before = self._counts()
+        seen = []
+        real_connect = socket.socket.connect
+
+        def guarded_connect(sock, address, *args, **kwargs):
+            if address[0] not in ("127.0.0.1", "::1"):
+                raise AssertionError("non-loopback connect: {}".format(address))
+            seen.append(address)
+            return real_connect(sock, address, *args, **kwargs)
+
+        with mock.patch.object(socket.socket, "connect", guarded_connect):
+            with mock.patch.object(
+                otel, "otlp_payload", wraps=otel.otlp_payload
+            ) as payload_mock:
+                result = otel.self_test(self.conn, home=self.home)
+        self.assertEqual(
+            set(result),
+            {"ok", "endpoint", "status", "bytes", "spans", "error", "refused"},
+        )
+        self.assertTrue(result["ok"])
+        self.assertTrue(result["endpoint"].startswith("http://127.0.0.1:"))
+        self.assertEqual(result["status"], 200)
+        self.assertEqual(result["spans"], 1)
+        self.assertIsNone(result["error"])
+        self.assertIsNone(result["refused"])
+        self.assertTrue(seen)
+        self.assertTrue(all(address[0] in ("127.0.0.1", "::1") for address in seen))
+        probe = payload_mock.call_args.args[1]
+        expected = len(
+            json.dumps(
+                otel.otlp_payload(self.conn, probe),
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode("utf-8")
+        )
+        self.assertEqual(result["bytes"], expected)
+        self.assertEqual(self._counts(), before)
+
+    def test_self_test_refusals_and_config_errors_are_results_not_exceptions(self):
+        def no_listener_call():
+            with mock.patch.object(
+                otel.http.server,
+                "HTTPServer",
+                side_effect=AssertionError("listener started"),
+            ):
+                return otel.self_test(self.conn, home=self.home)
+
+        set_setting(self.conn, "otel.headers", "{not json")
+        self.conn.commit()
+        result = no_listener_call()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "ValidationError")
+        self.assertIsNone(result["refused"])
+        self.assertIsNone(result["status"])
+
+        set_setting(
+            self.conn, "otel.headers", json.dumps({"X": "secret:otel.missing"})
+        )
+        self.conn.commit()
+        result = no_listener_call()
+        self.assertFalse(result["ok"])
+        self.assertEqual(
+            result["error"],
+            "ValidationError" if crypto.HAVE_CRYPTO else "CryptoUnavailable",
+        )
+        self.assertIsNone(result["refused"])
+
+        self.conn.execute("DELETE FROM settings WHERE key = 'otel.headers'")
+        self.conn.commit()
+        controls.enter_safe_mode(self.conn, actor="tester")
+        result = no_listener_call()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["refused"], "safe_mode")
+        self.assertIsNone(result["status"])
+        controls.leave_safe_mode(self.conn, actor="tester", confirm=True)
+
+        controls.freeze(self.conn, "external", "incident")
+        result = no_listener_call()
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["refused"], "frozen")
+        self.assertIsNone(result["status"])
+        controls.unfreeze(self.conn, "external", actor="tester")
+
+        with mock.patch.object(
+            otel, "_self_test_behavior", return_value="500"
+        ):
+            result = otel.self_test(self.conn, home=self.home)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "HTTPError")
+        self.assertEqual(result["status"], 500)
+
+        with mock.patch.object(
+            otel, "_self_test_behavior", return_value="mismatch"
+        ):
+            result = otel.self_test(self.conn, home=self.home)
+        self.assertFalse(result["ok"])
+        self.assertEqual(result["error"], "payload_mismatch")
+        self.assertEqual(result["status"], 200)
+        self.assertEqual(result["spans"], 0)
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "crypto extra not installed")
+    def test_cli_otel_test_json_human_and_exit_codes(self):
+        code, out, err = self._cli("otel", "test", "--json")
+        self.assertEqual(code, 0)
+        document = json.loads(out)
+        self.assertEqual(
+            set(document),
+            {"ok", "endpoint", "status", "bytes", "spans", "error", "refused"},
+        )
+        self.assertTrue(document["ok"])
+        self.assertTrue(document["endpoint"].startswith("http://127.0.0.1:"))
+        code, out, err = self._cli("otel", "test")
+        self.assertEqual(code, 0)
+        self.assertTrue(out.startswith("otel test OK: "))
+
+        set_setting(self.conn, "otel.headers", "{not json")
+        self.conn.commit()
+        code, out, err = self._cli("otel", "test", "--json")
+        self.assertEqual(code, 1)
+        document = json.loads(out)
+        self.assertFalse(document["ok"])
+        self.assertEqual(document["error"], "ValidationError")
+        code, out, err = self._cli("otel", "test")
+        self.assertEqual(code, 1)
+        self.assertIn("otel test failed: ValidationError", err)
+
+        set_setting(
+            self.conn,
+            "otel.headers",
+            json.dumps({"X-Acme-Tenant": "acme"}),
+        )
+        self.conn.commit()
+        code, out, err = self._cli("otel", "status", "--json")
+        self.assertEqual(code, 0)
+        document = json.loads(out)
+        self.assertEqual(
+            document["headers"],
+            {"configured": True, "names": ["X-Acme-Tenant"]},
+        )
+        for key in (
+            "sample_ratio",
+            "export",
+            "counters",
+            "otel.spans_sampled_out",
+        ):
+            self.assertIn(key, document)
+        self.assertNotIn("acme", out)
 
 
 if __name__ == "__main__":
