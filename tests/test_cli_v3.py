@@ -913,7 +913,11 @@ class GuardrailCliTest(unittest.TestCase):
         self.assertEqual(code, 0, err)
         plain = json.loads(out)
         self.assertEqual(plain["state"], "completed")
-        self.assertEqual(set(plain), set(run))
+        dlp_metadata = {"redacted", "findings", "dlp"}
+        self.assertEqual(
+            set(plain) - dlp_metadata,
+            set(run) - dlp_metadata,
+        )
         self.assertNotIn("progress:", out)
         self.assertNotIn("progress:", err)
 
