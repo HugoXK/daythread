@@ -373,7 +373,7 @@ class ModelToolCallsMigrationTest(unittest.TestCase):
             self.assertIn("idx_model_tool_calls_run", indexes)
             migration = [m for m in migrations.MIGRATIONS if m.name == "model tool calls"]
             self.assertEqual(len(migration), 1)
-            self.assertEqual(migration[0].version, migrations.LATEST_VERSION)
+            self.assertEqual(migration[0].version, 62)
         finally:
             conn.close()
 

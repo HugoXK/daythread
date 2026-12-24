@@ -439,7 +439,7 @@ class MigrationTest(unittest.TestCase):
         conn.execute("INSERT INTO meta(key, value) VALUES('test.marker', 'keep')")
         conn.commit()
         init_db(conn)
-        self.assertEqual(migrations.LATEST_VERSION, 62)
+        self.assertEqual(migrations.LATEST_VERSION, 63)
         self.assertEqual(migrations.current_version(conn), migrations.LATEST_VERSION)
         columns = [
             row[1]
