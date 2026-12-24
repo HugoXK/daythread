@@ -2140,10 +2140,12 @@ def _make_handler(
                         raise ValueError("Use YYYY-MM-DD for the due date")
                     if due:
                         datetime.strptime(due, "%Y-%m-%d")
-                    commitments.propose(
+                    item = commitments.propose(
                         conn, description, counterparty=party or None,
                         direction=field("direction"), due_at=due or None,
                     )
+                    if item["status"] != "proposed":
+                        raise ValueError("This commitment already exists. Change its description or date.")
                     self._redirect("/ui/commitments", request_id)
                     return
 

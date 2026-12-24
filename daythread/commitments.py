@@ -103,13 +103,16 @@ def propose(
         SELECT * FROM commitments
         WHERE description = ? AND COALESCE(counterparty, '') = COALESCE(?, '')
           AND COALESCE(due_at, '') = COALESCE(?, '')
-          AND direction = ? AND sensitivity = ?
-          AND status NOT IN ('done', 'dropped')
         LIMIT 1
         """,
-        (description, counterparty, stored_due, direction, sensitivity),
+        (description, counterparty, stored_due),
     ).fetchone()
     if existing:
+        if existing["direction"] != direction or existing["sensitivity"] != sensitivity:
+            raise ValidationError(
+                "A different commitment already uses this description, counterparty "
+                "and date. Change the description or date to distinguish it."
+            )
         return _row(existing)
 
     commitment_id = uuid4().hex
