@@ -16,7 +16,7 @@ import sqlite3
 import ssl
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -358,6 +358,27 @@ class ApiServer:
         self.httpd.serve_forever()
 
 
+def _calendar_day(value: str) -> date:
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise ValueError("Choose a calendar date in YYYY-MM-DD format.")
+    day = date.fromisoformat(value)
+    if not 1900 <= day.year <= 9998:
+        raise ValueError("Choose a year between 1900 and 9998.")
+    return day
+
+
+def _calendar_time(day: date, value: str) -> datetime:
+    """Interpret wall time in the same local timezone used by Today."""
+    if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", value):
+        raise ValueError("Choose a time in HH:MM format.")
+    wall = datetime.combine(day, datetime.strptime(value, "%H:%M").time())
+    first = wall.replace(fold=0).astimezone()
+    second = wall.replace(fold=1).astimezone()
+    if first.utcoffset() != second.utcoffset() or first.replace(tzinfo=None) != wall:
+        raise ValueError("This time is skipped or repeated by a clock change. Choose another time.")
+    return first
+
+
 def _make_handler(
     home: Path,
     db_path: Path,
@@ -433,6 +454,19 @@ def _make_handler(
                 if path in ("/ui/manifest.webmanifest", "/ui/icon.svg", "/ui-sw.js",
                             "/ui/offline"):
                     self._handle_ui_pwa(path, method, conn, request_id)
+                    return
+                if path == "/ui/calendar" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    try:
+                        day = _calendar_day(query["day"][0]) if "day" in query else date.today()
+                    except ValueError as exc:
+                        self._problem_page(error_for_code("validation_error", str(exc)), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    page = ui.calendar_page(conn, ui.csrf_token(csrf_secret, token), page_nonce, day)
+                    self._html(200, page, request_id, page_nonce)
                     return
                 if path == "/ui/ask" and method in ("GET", "POST"):
                     self._handle_ui_ask(conn, method, request_id)
@@ -666,7 +700,7 @@ def _make_handler(
                         page_nonce,
                     )
                     return
-                if method == "POST" and path in ("/ui/task-plans", "/ui/commitments"):
+                if method == "POST" and path in ("/ui/task-plans", "/ui/commitments", "/ui/calendar"):
                     self._handle_ui_proposal(path, conn, request_id)
                     return
                 if path == "/ui/tasks" and method == "POST":
@@ -2281,22 +2315,39 @@ def _make_handler(
                     self._redirect("/ui/commitments", request_id)
                     return
 
-                titles = [" ".join(line.split()) for line in field("titles").splitlines()
-                          if line.strip()]
-                if not 1 <= len(titles) <= 10 or any(len(t) > 120 for t in titles):
-                    raise ValueError("Enter 1 to 10 tasks, each up to 120 characters")
                 key = field("submission")
                 if not re.fullmatch("[0-9a-f]{32}", key):
-                    raise ValueError("Reload Tasks and submit again")
-                steps = [
-                    {"id": "s{}".format(i), "tool": "task.create", "args": {"title": title}}
-                    for i, title in enumerate(titles, 1)
-                ]
-                digest = hashlib.sha256("\n".join(titles).encode()).hexdigest()
+                    raise ValueError("Reload the form and submit again.")
+                if path == "/ui/calendar":
+                    title = " ".join(field("title").split())
+                    if not 1 <= len(title) <= 120:
+                        raise ValueError("Enter a title of up to 120 characters.")
+                    day = _calendar_day(field("day"))
+                    start = _calendar_time(day, field("start"))
+                    end = _calendar_time(day, field("end"))
+                    if end <= start:
+                        raise ValueError("Choose an end time later on the same day.")
+                    args = {"title": title, "start": start.isoformat(), "end": end.isoformat()}
+                    steps = [{"id": "s1", "tool": "calendar.add", "args": args}]
+                    intent = "Add local event on {}".format(day.isoformat())
+                    namespace = "calendar"
+                    content = json.dumps(args, sort_keys=True)
+                else:
+                    titles = [" ".join(line.split()) for line in field("titles").splitlines()
+                              if line.strip()]
+                    if not 1 <= len(titles) <= 10 or any(len(t) > 120 for t in titles):
+                        raise ValueError("Enter 1 to 10 tasks, each up to 120 characters")
+                    steps = [
+                        {"id": "s{}".format(i), "tool": "task.create", "args": {"title": title}}
+                        for i, title in enumerate(titles, 1)
+                    ]
+                    intent = "Create {} local tasks".format(len(steps))
+                    namespace = "tasks"
+                    content = "\n".join(titles)
+                digest = hashlib.sha256(content.encode()).hexdigest()
                 run = runtime.propose_plan(
-                    conn, home, steps, intent="Create {} local tasks".format(len(steps)),
-                    force_approval=True, taint="untrusted",
-                    idempotency_key="ui-tasks:{}:{}".format(key, digest),
+                    conn, home, steps, intent=intent, force_approval=True, taint="untrusted",
+                    idempotency_key="ui-{}:{}:{}".format(namespace, key, digest),
                 )
             except ValueError as exc:
                 self._problem_page(error_for_code("validation_error", str(exc)), request_id)

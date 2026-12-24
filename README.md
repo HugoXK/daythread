@@ -95,7 +95,7 @@ open deprecations are indexed in
   smoke, Dockerfile, and CI.
 - **Privacy/DSAR**: per-subject export, soft/hard forget, tombstone purge, and
   audit records.
-- **Dashboard**: `dt ui` serves a loopback dashboard with Today, Ask, proactivity,
+- **Dashboard**: `dt ui` serves a loopback dashboard with Today, Ask, Calendar, proactivity,
   commitments, approvals, runs (each run recomputes its hash chain on open),
   conflicts, memory, inbox, tasks, connections, trust and system pages, plus a
   PWA manifest and an offline page ([`docs/UI.md`](docs/UI.md)). The API bearer

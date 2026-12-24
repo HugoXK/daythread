@@ -10,10 +10,12 @@ import json
 import os
 import re
 import tempfile
+import time
 import unittest
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import date
 from pathlib import Path
 from unittest import mock
 
@@ -313,6 +315,82 @@ class AskPageTest(WorkspaceTest):
         self.assertNotIn("private-upstream-error", page)
         self.assertIn("retry me", page)
         self.assertIn('role="alert"', page)
+
+
+class CalendarPageTest(WorkspaceTest):
+    path = "/ui/calendar"
+
+    def fields(self):
+        page = self.get(self.path)[2]
+        return {
+            "csrf": self.csrf(self.path),
+            "submission": re.search(r'name="submission" value="([0-9a-f]+)"', page).group(1),
+            "title": "项目评审 <午后>",
+            "day": date.today().isoformat(),
+            "start": "13:00",
+            "end": "14:30",
+        }
+
+    def test_review_approve_and_find_on_both_pages(self):
+        fields = self.fields()
+        status, headers, _ = self.post(self.path, fields)
+        self.assertEqual(status, 303)
+        self.assertEqual(self.post(self.path, fields)[1]["Location"], headers["Location"])
+        run, = runtime.list_runs(self.conn)
+        self.assertEqual(run["state"], "pending_approval")
+        self.assertEqual(headers["Location"], "/ui/approvals#review-" + run["id"])
+        self.assertIn("calendar.add", self.get("/ui/approvals")[2])
+        self.assertIsNone(self.conn.execute("SELECT id FROM calendar_events").fetchone())
+        status = self.post("/ui/approvals/" + run["id"],
+                           {"csrf": fields["csrf"], "decision": "approve"})[0]
+        self.assertEqual(status, 303)
+        self.assertEqual(self.post(self.path, fields)[1]["Location"], "/ui/runs/" + run["id"])
+        row, = self.conn.execute("SELECT * FROM calendar_events").fetchall()
+        self.assertEqual(row["source_run"], run["id"])
+        self.assertEqual(row["title"], fields["title"])
+        for path in (self.path, "/ui"):
+            page = self.get(path)[2]
+            self.assertIn("项目评审 &lt;午后&gt;", page)
+            self.assertIn("13:00", page)
+            self.assertIn("1 h 30 min", page)
+        self.assertNotIn("项目评审", self.get(self.path + "?day=2088-02-29")[2])
+
+    def test_invalid_values_and_ui_guards(self):
+        fields = self.fields()
+        self.assertEqual(self.get(self.path + "?day=2025-02-29")[0], 400)
+        for name, value in (("submission", "bad"), ("title", " "), ("title", "x" * 121),
+                            ("day", "2026-02-30"), ("start", "25:00"), ("end", "13:00"),
+                            ("end", "12:59"), ("start", "11:30Z")):
+            self.assertEqual(self.post(self.path, {**fields, name: value})[0], 400, name)
+        self.assertEqual(self.post(self.path, {**fields, "csrf": "wrong"})[0], 403)
+        set_setting(self.conn, "api.ui_enabled", "0")
+        self.conn.commit()
+        self.assertEqual(self.get(self.path)[0], 404)
+        self.assertEqual(self.post(self.path, fields)[0], 404)
+        self.assertFalse(runtime.list_runs(self.conn))
+
+    def test_rejected_event_never_appears(self):
+        fields = self.fields()
+        self.assertEqual(self.post(self.path, fields)[0], 303)
+        run, = runtime.list_runs(self.conn)
+        self.assertEqual(self.post("/ui/approvals/" + run["id"],
+                                   {"csrf": fields["csrf"], "decision": "reject"})[0], 303)
+        self.assertEqual(self.post(self.path, fields)[0], 303)
+        self.assertIsNone(self.conn.execute("SELECT id FROM calendar_events").fetchone())
+
+    @unittest.skipUnless(hasattr(time, "tzset"), "requires local time zone switching")
+    def test_skipped_and_repeated_hours_cannot_be_silently_shifted(self):
+        fields = self.fields()
+        try:
+            with mock.patch.dict(os.environ, TZ="America/New_York"):
+                time.tzset()
+                for day, start in (("2030-03-10", "02:30"), ("2030-11-03", "01:30")):
+                    result = self.post(self.path, {**fields, "day": day, "start": start, "end": "03:30"})
+                    self.assertEqual(result[0], 400)
+                    self.assertIn("clock change", result[2])
+        finally:
+            time.tzset()
+        self.assertFalse(runtime.list_runs(self.conn))
 
 
 class TasksPageTest(WorkspaceTest):

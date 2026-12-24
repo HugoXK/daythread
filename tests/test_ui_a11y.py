@@ -20,6 +20,7 @@ from daythread.server import ApiServer
 PAGES = (
     "/ui",
     "/ui/ask",
+    "/ui/calendar",
     "/ui/inbox",
     "/ui/tasks",
     "/ui/runs",

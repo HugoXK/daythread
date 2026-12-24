@@ -86,6 +86,8 @@ written.
 | GET | `/v1/metrics` | JSON metrics |
 | GET | `/metrics` | Prometheus text |
 | GET | `/ui` | Today shell (loopback) |
+| GET | `/ui/calendar` | list events starting on optional server-local `day` (YYYY-MM-DD), default today |
+| POST | `/ui/calendar` | propose one local `calendar.add` for approval with `csrf`, `submission`, `title` (1–120 characters), `day`, `start` and `end` (HH:mm, same day) |
 | GET | `/ui/ask` | fresh conversation form, configured routes and daily usage. No provider call. |
 | POST | `/ui/ask` | submit `prompt`, `csrf`, single-use `ticket` and the unchanged hidden `history`. Remote chains require `remote=yes` on each turn. Use `action=clear` to invalidate the ticket and start again. |
 | GET | `/ui/inbox` | approvals, conflicts, commitments and due tasks in one queue (loopback) |

@@ -83,6 +83,19 @@ Density:
 
 Rules: one focus only. If the agent has nothing to suggest, show a calm empty state, not a fake suggestion.
 
+### Calendar (`/ui/calendar`)
+
+Choose a date to see events starting on that day. Timed entries use the
+server's local clock. All-day entries keep their recorded date. The header
+shows the offset at the start of the selected day.
+
+Enter a title and a same-day start and end, then select **Review event**.
+Nonexistent and ambiguous times during clock changes are rejected. Check
+the timestamps in Approvals before approving. **View calendar day** opens
+the saved event's day. Rejecting the proposal leaves the agenda unchanged.
+This adds a local event only. It does not send invitations or update external
+calendar services.
+
 ### Ask (`/ui/ask`)
 
 Open Ask to review the model chain, destination hosts and daily token usage.

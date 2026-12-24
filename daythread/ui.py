@@ -47,6 +47,8 @@ from .errors import LedgerCorruptError
 __all__ = [
     "approval_diff",
     "approvals_page",
+    "ask_page",
+    "calendar_page",
     "connections_page",
     "csrf_ok",
     "csrf_token",
@@ -838,6 +840,16 @@ def _next_actions(
     return actions[:limit]
 
 
+def _events_for_day(conn, day: date) -> List[Dict[str, Any]]:
+    stamp = day.isoformat()
+    rows = conn.execute(
+        "SELECT * FROM calendar_events WHERE substr(start, 1, 10) = ?"
+        " OR date(start, 'localtime') = ? ORDER BY start, id",
+        (stamp, stamp),
+    )
+    return [event for event in map(dict, rows) if _event_day(event) == day]
+
+
 def today_view(conn) -> Dict[str, Any]:
     data = brief.morning_brief(conn)
     record = brief.compose(conn, "morning", data=data)
@@ -847,15 +859,7 @@ def today_view(conn) -> Dict[str, Any]:
     # The brief uses UTC days. The agenda's day is the local one, and the
     # all-day shapes stay on the date they were written (#576 review).
     today = datetime.now().astimezone().date()
-    candidates = [dict(row) for row in conn.execute(
-        "SELECT * FROM calendar_events"
-        " WHERE length(start) = 10"
-        "    OR start LIKE '%T00:00:00+00:00'"
-        "    OR start LIKE '%T00:00:00Z'"
-        "    OR date(start, 'localtime') = ?",
-        (today.isoformat(),),
-    )]
-    events = [row for row in candidates if _event_day(row) == today]
+    events = _events_for_day(conn, today)
     tasks = tasks_module.list_tasks(conn, limit=6)
     recent_runs = runtime.list_runs(conn, limit=6)
     recent_facts = memory.recent_facts(conn, limit=6)
@@ -2009,6 +2013,7 @@ _NAV = (
             ("Ask", "/ui/ask"),
             ("Inbox", "/ui/inbox"),
             ("Tasks", "/ui/tasks"),
+            ("Calendar", "/ui/calendar"),
             ("Runs", "/ui/runs"),
         ),
     ),
@@ -2043,6 +2048,7 @@ _NAV_ICONS = {
     "Ask": "agent",
     "Inbox": "inbox",
     "Tasks": "tasks",
+    "Calendar": "calendar",
     "Runs": "runs",
     "Approvals": "approvals",
     "Commitments": "commitments",
@@ -2591,7 +2597,7 @@ def today_page(
         + _icon("calendar")
         + esc(i18n.translate("today.brief_badge", locale))
         + "</h2>"
-        '<span class="muted">{}</span></div>'
+        '<a class="panel-link" href="/ui/calendar">Calendar · {}</a></div>'
         '<ul class="agenda">{}</ul>'
         "{}"
         "</section>".format(
@@ -3196,6 +3202,51 @@ def _task_bucket(task: Dict[str, Any], today: date) -> str:
     if day == today:
         return "today"
     return "upcoming"
+
+
+def calendar_page(conn, csrf: str, page_nonce: str, day: date) -> str:
+    stamp = day.isoformat()
+    zone = datetime.combine(day, datetime.min.time()).astimezone().strftime("%Z (UTC%z)")
+    agenda = _agenda(_events_for_day(conn, day))
+    rows = "".join(
+        '<li class="agenda-row"><span class="agenda-time">{}</span>'
+        '<span class="agenda-rail" aria-hidden="true"><span class="agenda-dot"></span></span>'
+        '<span class="agenda-body"><span class="agenda-title">{}</span>'
+        '<span class="agenda-meta">{}</span></span></li>'.format(
+            esc(row["when"]), esc(row["title"]), esc(row["meta"]),
+        ) for row in agenda
+    )
+    links = []
+    for delta, label in ((-1, "Previous day"), (0, "Today"), (1, "Next day")):
+        target = day + timedelta(days=delta) if delta else date.today()
+        if 1900 <= target.year <= 9998:
+            links.append('<a href="/ui/calendar?day={}">{}</a>'.format(target.isoformat(), label))
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">Workspace</p>'
+        '<h1>Calendar</h1><p class="muted">Server time at the start of this day · {}</p>'
+        '</div><a class="head-link" href="/ui/connections">Calendar sources</a></header>'.format(esc(zone)),
+        _controls_banner(conn),
+        '<form class="filters" action="/ui/calendar" method="get">'
+        '<label>Date <input type="date" name="day" required value="{}"></label>'
+        '<button type="submit">Go</button>{}</form>'.format(stamp, " ".join(links)),
+        '<section class="panel"><div class="panel-head"><h2>{}</h2><span>{}</span></div>'
+        '<ul class="agenda">{}</ul></section>'.format(
+            stamp, _count(len(agenda), "event"), rows or '<li class="muted">No events starting this day.</li>',
+        ),
+        '<section class="panel"><h2>New local event</h2>'
+        '<form method="post" action="/ui/calendar" class="filters">{}'
+        '<input type="hidden" name="submission" value="{}">'
+        '<label>Title <input name="title" maxlength="120" required></label>'
+        '<label>Day <input type="date" name="day" value="{}" required></label>'
+        '<label>Start <input type="time" name="start" required></label>'
+        '<label>End <input type="time" name="end" required></label>'
+        '<button class="primary" type="submit">Review event</button></form>'
+        '<p class="muted">Use server time and finish on the same day. Approval adds the event '
+        'to this workspace only. No invitations are sent.</p></section>'.format(
+            _csrf_field(csrf), secrets.token_hex(16), stamp,
+        ),
+    ]
+    return _shell("Calendar", page_nonce, "".join(body), {}, "")
 
 
 def _task_form(csrf: str, next_url: str) -> str:
@@ -5534,6 +5585,16 @@ def approvals_page(
                 else "Nothing is pending now."
             ),
         )
+        if decided == "approve":
+            event = conn.execute(
+                "SELECT start, end FROM calendar_events WHERE source_run = ? ORDER BY start LIMIT 1",
+                (decided_run,),
+            ).fetchone()
+            day = _event_day(dict(event)) if event else None
+            if day:
+                decision += '<a class="head-link" href="/ui/calendar?day={}">View calendar day</a>'.format(
+                    day.isoformat()
+                )
     body = [
         '<header class="page-head"><div><p class="eyebrow">Review queue</p>'
         "<h1>Approvals</h1>"
