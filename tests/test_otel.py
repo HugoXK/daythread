@@ -972,7 +972,6 @@ class OtelExportTest(unittest.TestCase):
 
 
 class OtelHeadersTest(unittest.TestCase):
-    @unittest.skipUnless(crypto.HAVE_CRYPTO, "crypto extra not installed")
     def test_headers_parse_validate_and_resolve_secrets(self):
         with mock.patch.dict(os.environ, {"DAYTHREAD_OTEL_TOKEN": ""}):
             tmp = tempfile.TemporaryDirectory()
@@ -1005,29 +1004,32 @@ class OtelHeadersTest(unittest.TestCase):
                 {"configured": True, "names": ["A-Header", "Z-Header"]},
             )
 
-            vault = crypto.SecretVault(conn, home)
-            vault.set("otel.acme.key", "s3cret")
-            self._headers(
-                conn, json.dumps({"X-Acme-Tenant": "secret:otel.acme.key"})
-            )
-            self.assertEqual(
-                otel.export_headers(conn, home),
-                {"X-Acme-Tenant": "s3cret"},
-            )
-            self.assertNotIn("s3cret", json.dumps(otel.status(conn)))
-            self.assertIsInstance(otel.validate(conn), dict)
-            with self.assertRaises(ValidationError) as ctx:
-                otel.export_headers(conn)
-            self.assertIn("requires a home directory", str(ctx.exception))
-            self.assertNotIn("s3cret", str(ctx.exception))
+            if crypto.HAVE_CRYPTO:
+                vault = crypto.SecretVault(conn, home)
+                vault.set("otel.acme.key", "s3cret")
+                self._headers(
+                    conn, json.dumps({"X-Acme-Tenant": "secret:otel.acme.key"})
+                )
+                self.assertEqual(
+                    otel.export_headers(conn, home),
+                    {"X-Acme-Tenant": "s3cret"},
+                )
+                self.assertNotIn("s3cret", json.dumps(otel.status(conn)))
+                self.assertIsInstance(otel.validate(conn), dict)
+                with self.assertRaises(ValidationError) as ctx:
+                    otel.export_headers(conn)
+                self.assertIn("requires a home directory", str(ctx.exception))
+                self.assertNotIn("s3cret", str(ctx.exception))
 
-            self._headers(conn, json.dumps({"X-Acme-Tenant": "secret:otel.missing"}))
-            with self.assertRaises(ValidationError) as ctx:
-                otel.export_headers(conn, home)
-            self.assertEqual(
-                str(ctx.exception),
-                "otel.headers secret is missing: otel.missing",
-            )
+                self._headers(
+                    conn, json.dumps({"X-Acme-Tenant": "secret:otel.missing"})
+                )
+                with self.assertRaises(ValidationError) as ctx:
+                    otel.export_headers(conn, home)
+                self.assertEqual(
+                    str(ctx.exception),
+                    "otel.headers secret is missing: otel.missing",
+                )
 
             invalid = [
                 ("{not json", "otel.headers must be a JSON object"),

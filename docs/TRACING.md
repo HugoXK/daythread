@@ -165,10 +165,10 @@ use canonical JSON as `stringValue`), and status code `1` for `ok`, otherwise
 code `2` with `error_class`/status as `message`. The request is
 `Content-Type: application/json`; the token is not part of the payload.
 
-There is no background thread, automatic export or CLI export command.
-`dt otel test` is only a loopback self-test. `dt otel status` reports the
-export block, configured header names and the export counters without the
-token or any header value.
+There is no background export thread, automatic export or CLI export command.
+`dt otel test` is only a loopback self-test whose temporary collector stops when
+it returns. `dt otel status` reports the export block, configured header names
+and the export counters without the token or any header value.
 
 ## Testing export with dt otel test
 
