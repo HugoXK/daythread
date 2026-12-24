@@ -1209,7 +1209,7 @@ progress.budget::-moz-progress-bar{background:var(--accent);border-radius:999px}
 .field{display:flex;flex-direction:column;gap:5px;min-width:0}
 .ask-form{display:grid;gap:14px;margin:18px 0}
 .ask-form button{justify-self:start}
-.ask-text{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}
+.ask-text,.ask-question{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}
 .field textarea{box-sizing:border-box;width:100%;resize:vertical;padding:12px;border:1px solid var(--border-strong);border-radius:10px;background:var(--input-bg);color:var(--text);font:inherit}
 .field>span{font-size:9.5px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
 .field input,.field select{width:100%}
@@ -3215,6 +3215,24 @@ def _task_form(csrf: str, next_url: str) -> str:
     ).format(csrf=_csrf_field(csrf), next_field=_next_field(next_url))
 
 
+def _task_plan_form(csrf: str, draft: Optional[str] = None) -> str:
+    return (
+        '<details class="panel task-create-panel" id="task-plan">'
+        '<summary>{summary}</summary>'
+        '<form class="filters" method="post" action="/ui/task-plans">{csrf}'
+        '<input type="hidden" name="submission" value="{submission}">'
+        '<label class="field">One task per line (up to 10, 120 characters each)'
+        '<textarea name="titles" rows="5" maxlength="1210" required>{text}</textarea></label>'
+        '<button type="submit">Review plan</button></form>'
+        '<p class="muted">Edit the draft before review. Only approved plans create local tasks.</p>'
+        '</details>'
+    ).format(
+        csrf=_csrf_field(csrf), submission=secrets.token_hex(16),
+        summary="Make a task plan from this answer" if draft is not None else "Plan several tasks",
+        text=esc(draft or ""),
+    )
+
+
 def tasks_page(
     conn, csrf: str, page_nonce: str, embed_token: Optional[str] = None
 ) -> str:
@@ -3297,17 +3315,7 @@ def tasks_page(
              ("Other open", counts["open"] - counts["today"] - counts["overdue"], "stone")],
         ),
         _task_form(csrf, "/ui/tasks"),
-        '<details class="panel task-create-panel" id="task-plan">'
-        '<summary>Plan several tasks</summary>'
-        '<form class="filters" method="post" action="/ui/task-plans">{csrf}'
-        '<input type="hidden" name="submission" value="{submission}">'
-        '<label class="field">One task per line (up to 10, 120 characters each)'
-        '<textarea name="titles" rows="5" maxlength="1210" required></textarea></label>'
-        '<button type="submit">Review plan</button></form>'
-        '<p class="muted">Only approved plans create local tasks. '
-        'Review the proposed changes before approving.</p></details>'.format(
-            csrf=_csrf_field(csrf), submission=secrets.token_hex(16),
-        ),
+        _task_plan_form(csrf),
         empty,
         "".join(sections)
         or '<p class="muted">Nothing open. Add a task above.</p>',
@@ -3687,18 +3695,41 @@ def facts_page(
 def ask_page(
     conn, csrf: str, page_nonce: str, preview: Dict[str, Any], ticket: str,
     prompt: str = "", reply: Optional[Dict[str, Any]] = None, error: str = "",
+    *, history: List[Dict[str, str]], encoded: str, trimmed: bool,
 ) -> str:
     routes = preview["destinations"]
     echo = all(item["provider"] == "local.echo" for item in routes)
     parts = [
         '<header class="page-head"><div><p class="eyebrow">Workspace</p><h1>Ask</h1>'
-        '<p class="muted">One question per request. Only your message goes to the model. '
-        'No tasks, memory or previous answers are attached.</p></div></header>',
+        '<p class="muted">Follow-ups include up to 8 recent exchanges in this tab. '
+        'Tasks and saved memory stay out of the conversation. '
+        'Leaving the page starts a new chat.</p></div></header>',
         _controls_banner(conn),
     ]
     if error:
         parts.append('<p class="card" role="alert">{}</p>'.format(esc(error)))
+    if trimmed and reply is not None:
+        message = ("Older exchanges were dropped to fit the context limit." if history else
+                   "This exchange is too long to keep. Your next message starts a new chat.")
+        parts.append('<p role="status" class="muted">{}</p>'.format(message))
+    previous = history[:-2] if reply is not None else history
+    if previous:
+        rows = "".join(
+            '<p><strong>{}</strong></p><p class="ask-text">{}</p>'.format(
+                "You" if entry["role"] == "user" else "Assistant", esc(entry["content"]),
+            )
+            for entry in previous
+        )
+        parts.append(
+            '<details class="panel"><summary>Earlier messages ({})</summary>{}</details>'.format(
+                len(previous), rows,
+            )
+        )
     if reply is not None:
+        if history:
+            parts.append('<p class="ask-question"><strong>You</strong> {}</p>'.format(
+                esc(history[-2]["content"]),
+            ))
         parts.append(
             '<section class="panel" aria-labelledby="answer"><h2 id="answer">{}</h2>'
             '<p class="ask-text">{}</p><p class="muted">{} · {} · {} input tokens · '
@@ -3709,6 +3740,8 @@ def ask_page(
                 " · degraded route" if reply["degraded"] else "",
             )
         )
+        if reply["provider"] != "local.echo":
+            parts.append(_task_plan_form(csrf, reply["text"]))
     parts.append('<section class="panel"><h2>Model routing</h2><ol>')
     for item in routes:
         parts.append('<li>{} · {} · {}{}</li>'.format(
@@ -3730,18 +3763,21 @@ def ask_page(
         )
     consent = (
         '<label><input type="checkbox" name="remote" value="yes" required> '
-        'I agree to send this message to remote providers listed above, including fallbacks. '
+        'I agree to send this message and the recent conversation to the listed remote providers, including fallbacks. '
         'Usage charges may apply.</label>' if preview["remote"] else ""
     )
     parts.append(
         '<form class="ask-form" action="/ui/ask" method="post">{}'
         '<input type="hidden" name="ticket" value="{}">'
-        '<label class="field">Message<textarea rows="5" name="prompt" required '
+        '<input type="hidden" name="history" value="{}">'
+        '<label class="field">{}<textarea rows="5" name="prompt" required autocomplete="off" '
         'maxlength="{}">{}</textarea></label>{}'
-        '<button class="primary" type="submit"{}>{}</button></form>'
-        '<p class="muted">Keep sensitive information out of prompts. Responses are plain text. '
-        '<a href="/ui/ask">Clear</a></p></section>'.format(
-            _csrf_field(csrf), esc(ticket), int(preview["limit"]), esc(prompt),
+        '<div><button class="primary" type="submit"{}>{}</button> '
+        '<button type="submit" name="action" value="clear" formnovalidate>Clear conversation</button>'
+        '</div></form><p class="muted">The form expires after 15 minutes. '
+        'Keep sensitive information out of prompts.</p></section>'.format(
+            _csrf_field(csrf), esc(ticket), esc(encoded), "Follow-up" if history else "Message",
+            int(preview["limit"]), esc(prompt),
             consent, " disabled" if preview["paused"] else "",
             "Requests paused" if preview["paused"] else ("Test echo" if echo else "Send question"),
         )

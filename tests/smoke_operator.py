@@ -142,7 +142,32 @@ def main():
                 assert page.evaluate("document.documentElement.scrollWidth") <= 390
                 (payload,) = provider.httpd.chat_bodies
                 assert payload["messages"] == [{"role": "user", "content": "你好"}]
-                print("Ask sent just the explicit question to a loopback test provider")
+                page.fill("textarea[name=prompt]", "请继续")
+                page.click('button:text-is("Send question")')
+                page.wait_for_selector("text=Earlier messages (2)")
+                assert provider.httpd.chat_bodies[-1]["messages"] == [
+                    {"role": "user", "content": "你好"},
+                    {"role": "assistant", "content": "hi there"},
+                    {"role": "user", "content": "请继续"},
+                ]
+                page.click('button:text-is("Clear conversation")')
+                page.wait_for_selector("#answer", state="detached")
+                page.fill("textarea[name=prompt]", "请列出清单")
+                page.click('button:text-is("Send question")')
+                page.wait_for_selector("#answer")
+                assert provider.httpd.chat_bodies[-1]["messages"] == [
+                    {"role": "user", "content": "请列出清单"},
+                ]
+                page.click("#task-plan summary")
+                assert page.input_value("[name=titles]") == "hi there"
+                page.fill("[name=titles]", "仅供审核")
+                page.click('button:text("Review plan")')
+                page.wait_for_url("**/ui/approvals#review-*")
+                assert not tasks.list_tasks(c)
+                page.keyboard.press("r")
+                page.wait_for_selector("[data-decision=reject]")
+                assert not tasks.list_tasks(c)
+                print("Ask context, clear and reviewed draft verified through loopback HTTP")
             page.goto(base + "/ui/commitments")
             page.fill("input[name=description]", "准备演示")
             page.fill("[name=due]", "2099-02-10")

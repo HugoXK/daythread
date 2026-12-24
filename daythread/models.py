@@ -1787,6 +1787,7 @@ class ModelGateway:
             "used": self.usage_today(),
             "budget": config["daily_token_budget"],
             "limit": min(8000, config["max_input_chars"]),
+            "context_limit": min(32000, config["max_input_chars"]),
             "egress": config["egress"],
         }
 

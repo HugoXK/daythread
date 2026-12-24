@@ -5,6 +5,7 @@ pages only point at the owning module, so these assertions pin both the
 rendered affordance and the effect of submitting it.
 """
 
+import html
 import json
 import os
 import re
@@ -16,7 +17,7 @@ import urllib.request
 from pathlib import Path
 from unittest import mock
 
-from daythread import commitments, connectors, controls, memory, runtime, tasks
+from daythread import commitments, connectors, controls, memory, models, runtime, tasks
 from daythread.db import connect, init_db, set_setting
 from daythread.server import ApiServer
 
@@ -121,6 +122,114 @@ class AskPageTest(WorkspaceTest):
             name: re.search(r'name="{}" value="([^"]+)"'.format(name), page).group(1)
             for name in ("csrf", "ticket")
         }
+
+    def continuation(self, page):
+        return {
+            name: html.unescape(re.search(r'name="{}" value="([^"]*)"'.format(name), page).group(1))
+            for name in ("csrf", "ticket", "history")
+        }
+
+    def test_tab_isolation_clear_and_replay(self):
+        with mock.patch("daythread.models.ModelGateway.chat") as chat:
+            chat.return_value = models.ModelResponse("回答一", "test", "fixture")
+            path = "/ui/ask"
+            first = self.fields()
+            other = self.fields()
+            status, _, page = self.post(path, {**first, "prompt": "中文\n<&>"})
+            self.assertEqual(status, 200)
+            turn = self.continuation(page)
+            self.post(path, {**other, "prompt": "another tab"})
+            self.assertEqual(chat.call_args.args[0], [{"role": "user", "content": "another tab"}])
+            status, _, page = self.post(path, {**turn, "prompt": "第二问"})
+            self.assertEqual(status, 200)
+            self.assertEqual(chat.call_args.args[0], [
+                {"role": "user", "content": "中文\n<&>"},
+                {"role": "assistant", "content": "回答一"},
+                {"role": "user", "content": "第二问"},
+            ])
+            current = self.continuation(page)
+            self.assertNotIn('name="prompt" required autocomplete="off" maxlength="8000">第二问', page)
+            status, headers, _ = self.post(path, {**current, "action": "clear"})
+            self.assertEqual((status, headers.get("Location")), (303, path))
+            self.assertEqual(self.post(path, {**current, "prompt": "replay"})[0], 409)
+            self.assertEqual(chat.call_count, 3)
+            self.post(path, {**self.fields(), "prompt": "fresh"})
+            self.assertEqual(chat.call_args.args[0], [{"role": "user", "content": "fresh"}])
+
+    def test_replaced_context_and_route_never_reach_provider(self):
+        path = "/ui/ask"
+        old = self.fields()
+        other = self.fields()
+        _, _, page = self.post(path, {**old, "prompt": "previous"})
+        fields = self.continuation(page)
+        with mock.patch("daythread.models.ModelGateway.chat") as chat:
+            self.assertEqual(self.post(path, {**other, "history": fields["history"], "prompt": "x"})[0], 409)
+            set_setting(self.conn, "model.fallback", "openai.compatible")
+            self.conn.commit()
+            status, _, page = self.post(path, {**fields, "prompt": "x", "remote": "yes"})
+            self.assertEqual(status, 409)
+            self.assertNotIn("previous", page)
+            chat.assert_not_called()
+
+    def test_remote_consent_per_turn_and_recovery(self):
+        from daythread.errors import ProviderError
+
+        set_setting(self.conn, "model.fallback", "openai.compatible")
+        self.conn.commit()
+        path = "/ui/ask"
+        with mock.patch("daythread.models.ModelGateway.chat") as chat:
+            chat.return_value = models.ModelResponse("answer", "fixture", "demo")
+            _, _, page = self.post(path, {**self.fields(), "prompt": "first", "remote": "yes"})
+            fields = self.continuation(page)
+            status, _, page = self.post(path, {**fields, "prompt": "second"})
+            self.assertEqual(status, 400)
+            self.assertEqual(chat.call_count, 1)
+            chat.side_effect = ProviderError("private upstream failure")
+            status, _, page = self.post(path, {**self.continuation(page), "prompt": "second", "remote": "yes"})
+            self.assertEqual(status, 502)
+            self.assertNotIn("private upstream failure", page)
+            retry = self.continuation(page)
+            self.assertEqual(retry["history"], fields["history"])
+            chat.side_effect = None
+            self.post(path, {**retry, "prompt": "second", "remote": "yes"})
+            self.assertEqual([m["content"] for m in chat.call_args.args[0]], ["first", "answer", "second"])
+
+    def test_context_trims_only_complete_turns(self):
+        set_setting(self.conn, "model.max_input_chars", "16")
+        self.conn.commit()
+        path = "/ui/ask"
+        with mock.patch("daythread.models.ModelGateway.chat") as chat:
+            chat.return_value = models.ModelResponse("abc", "test", "demo")
+            fields = self.fields()
+            for message in ("one", "two", "three"):
+                status, _, page = self.post(path, {**fields, "prompt": message})
+                self.assertEqual(status, 200)
+                fields = self.continuation(page)
+            self.assertEqual([m["content"] for m in chat.call_args.args[0]], ["two", "abc", "three"])
+            self.assertIn("Older exchanges", page)
+            chat.return_value = models.ModelResponse("z" * 30, "test", "demo")
+            _, _, page = self.post(path, {**fields, "prompt": "new"})
+            self.assertEqual(self.continuation(page)["history"], "")
+            self.assertIn("too long to keep", page)
+
+    def test_answer_is_an_editable_draft_only(self):
+        with mock.patch("daythread.models.ModelGateway.chat") as chat:
+            chat.return_value = models.ModelResponse("A\n</textarea><script>bad()</script>", "fixture", "demo")
+            fields = self.fields()
+            _, _, page = self.post("/ui/ask", {**fields, "prompt": "plan"})
+        self.assertNotIn("<script>bad()", page)
+        self.assertIn("Make a task plan", page)
+        self.assertEqual(runtime.list_runs(self.conn), [])
+        submission = re.search(r'name="submission" value="([^"]+)"', page).group(1)
+        status, headers, _ = self.post("/ui/task-plans", {
+            "csrf": fields["csrf"], "submission": submission, "titles": "Review draft\nSend for approval",
+        })
+        self.assertEqual(status, 303)
+        run, = runtime.list_runs(self.conn)
+        self.assertIn(run["id"], headers["Location"])
+        self.assertEqual(run["state"], "pending_approval")
+        self.assertEqual(run["taint"], "untrusted")
+        self.assertEqual(tasks.list_tasks(self.conn), [])
 
     def test_echo_is_labeled_escaped_and_not_replayed(self):
         fields = {**self.fields(), "prompt": "测试</textarea><script>bad()</script>"}

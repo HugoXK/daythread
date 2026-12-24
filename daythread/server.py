@@ -369,8 +369,9 @@ def _make_handler(
         sse_audit if sse_audit is not None else {"count": 0}
     )
     csrf_secret = secrets.token_hex(32)
-    # Only the preview revision and expiry are retained, never the prompt.
-    ask_tickets: Dict[str, Tuple[str, float]] = {}
+    # The page carries its own history. Bind the exact bytes to a one-use
+    # ticket so a client cannot splice in system messages or other tabs.
+    ask_tickets: Dict[str, Tuple[str, float, bytes]] = {}
     ask_lock = threading.Lock()
     proxy_key = os.environ.get("DAYTHREAD_UI_PROXY_KEY", "")
     if proxy_key:
@@ -2156,6 +2157,13 @@ def _make_handler(
             form = self._ui_form(request_id) if method == "POST" else {}
             if form is None:
                 return
+            issued = None
+            if method == "POST":
+                with ask_lock:
+                    issued = ask_tickets.pop((form.get("ticket") or [""])[-1], None)
+                if form.get("action") == ["clear"]:
+                    self._redirect("/ui/ask", request_id)
+                    return
             gateway = models.ModelGateway(conn, home=home)
             try:
                 preview = gateway.chat_preview()
@@ -2171,12 +2179,21 @@ def _make_handler(
             )
             prompt = (form.get("prompt") or [""])[-1].strip()
             reply = None
+            history: list[dict[str, str]] = []
             status, error = 200, ""
+            trimmed = False
             if method == "POST":
-                with ask_lock:
-                    issued = ask_tickets.pop((form.get("ticket") or [""])[-1], None)
-                if not issued or issued[1] <= time.monotonic() or issued[0] != preview["revision"]:
-                    status, error = 409, "Form expired, already used or route changed. Review before resending."
+                encoded = (form.get("history") or [""])[-1]
+                valid = (
+                    issued is not None and issued[1] > time.monotonic()
+                    and issued[0] == preview["revision"]
+                    and hmac.compare_digest(issued[2], hashlib.sha256(encoded.encode()).digest())
+                )
+                if valid and encoded:
+                    # Only JSON produced below can pass the ticket check.
+                    history = json.loads(encoded)
+                if not valid:
+                    status, error = 409, "Conversation expired, changed or already submitted. Review before starting again."
                 elif not prompt or len(prompt) > preview["limit"]:
                     status, error = 400, "Enter a message within the length limit."
                 elif preview["remote"] and form.get("remote") != ["yes"]:
@@ -2192,11 +2209,20 @@ def _make_handler(
                         status, error = 429, "Request limit reached. Try again in a minute."
                     else:
                         try:
+                            messages = history + [{"role": "user", "content": prompt}]
+                            while sum(len(m["content"]) for m in messages) > preview["context_limit"]:
+                                messages = messages[2:]
+                                trimmed = True
                             result = gateway.chat(
-                                [{"role": "user", "content": prompt}], use_cache=False,
-                                expected_revision=issued[0],
+                                messages, use_cache=False, expected_revision=preview["revision"],
                             )
                             reply = result.to_dict()
+                            history = messages + [{"role": "assistant", "content": result.text}]
+                            prompt = ""
+                            while (len(history) > 16 or
+                                   sum(len(m["content"]) for m in history) >= preview["context_limit"]):
+                                history = history[2:]
+                                trimmed = True
                             preview["used"] = gateway.usage_today()
                         except DaythreadError as exc:
                             # Provider exception strings can contain headers or echoed input.
@@ -2206,15 +2232,21 @@ def _make_handler(
                                 "validation_error": "Review the model route and message length before retrying.",
                                 "egress_denied": "Network policy blocked this provider.",
                             }.get(exc.code, "No answer. Check the provider and model settings before retrying.")
+            # ASCII JSON survives HTML form newline normalization.
+            encoded = json.dumps(history, separators=(",", ":")) if history else ""
             ticket = secrets.token_hex(24)
             with ask_lock:
                 if len(ask_tickets) >= 1024:
                     del ask_tickets[next(iter(ask_tickets))]
-                ask_tickets[ticket] = (preview["revision"], time.monotonic() + 900)
+                ask_tickets[ticket] = (
+                    preview["revision"], time.monotonic() + 900,
+                    hashlib.sha256(encoded.encode()).digest(),
+                )
             page_nonce = ui.nonce()
             page = ui.ask_page(
                 conn, ui.csrf_token(csrf_secret, token), page_nonce, preview, ticket,
                 prompt=prompt[:preview["limit"]], reply=reply, error=error,
+                history=history, encoded=encoded, trimmed=trimmed,
             )
             self._html(status, page, request_id, page_nonce)
 

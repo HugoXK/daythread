@@ -86,8 +86,8 @@ written.
 | GET | `/v1/metrics` | JSON metrics |
 | GET | `/metrics` | Prometheus text |
 | GET | `/ui` | Today shell (loopback) |
-| GET | `/ui/ask` | single-message model form, configured routes and daily usage. No provider call. |
-| POST | `/ui/ask` | submit `prompt`, `csrf`, single-use `ticket` and `remote=yes` for remote destinations. No model tools, memory, history or response cache. |
+| GET | `/ui/ask` | fresh conversation form, configured routes and daily usage. No provider call. |
+| POST | `/ui/ask` | submit `prompt`, `csrf`, single-use `ticket` and the unchanged hidden `history`. Remote chains require `remote=yes` on each turn. Use `action=clear` to invalidate the ticket and start again. |
 | GET | `/ui/inbox` | approvals, conflicts, commitments and due tasks in one queue (loopback) |
 | GET | `/ui/tasks` | tasks grouped by due date (loopback) |
 | POST | `/ui/task-plans` | propose a local task plan for approval (`csrf`, `submission`, `titles`, 1–10 lines up to 120 characters each) |

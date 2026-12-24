@@ -91,9 +91,18 @@ start Ollama with an installed model, set `model.local.model` to its name and
 `model.provider` to `local.ollama`, then reload Ask. The model must be
 reachable from the Daythread server, including when running in a container.
 
-Each request carries only the typed message. The provider chain can include
-remote fallbacks, which require explicit consent before submission. No tools
-are offered. Answer text is HTML-escaped and the response cache is disabled.
+Each follow-up includes the new message and up to eight preceding exchanges.
+Oldest pairs drop first to fit the smaller of the configured input limit and
+32,000 characters. The page carries the recent conversation in a hidden form
+field. The ticket binds that field and the provider chain to prevent mixing
+tabs or changing message roles. The server retains a digest for this check.
+Clear conversation consumes the ticket and starts a new form. This does
+not erase browser history or records kept by providers.
+
+Remote fallbacks require fresh consent on every turn, including recent
+messages. Tasks and saved memory are excluded. No tools are offered.
+Use **Make a task plan from this answer** to edit an answer into task titles.
+Reviewing creates a pending plan. Only approval can create the tasks. Answer text is HTML-escaped and the response cache is disabled.
 The server keeps at most 1,024 outstanding form tickets for 15 minutes.
 A duplicate submission, expired form or changed destination requires a fresh
 review. A remote route is blocked during an external freeze. A local-only
