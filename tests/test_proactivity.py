@@ -838,6 +838,15 @@ class CommitmentTest(unittest.TestCase):
                 self.conn, commitment["id"], now=self.now + timedelta(days=2)
             )
 
+    def test_opposite_direction_and_repeated_work_are_distinct(self):
+        from daythread import commitments
+
+        first = self._proposal()
+        self.assertNotEqual(first["id"], self._proposal(direction="inbound")["id"])
+        self.assertNotEqual(first["id"], self._proposal(sensitivity="secret")["id"])
+        commitments.drop(self.conn, first["id"])
+        self.assertNotEqual(first["id"], self._proposal()["id"])
+
     def test_duplicate_proposal_is_idempotent(self):
         first = self._proposal()
         second = self._proposal()

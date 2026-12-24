@@ -86,16 +86,19 @@ written.
 | GET | `/ui` | Today shell (loopback) |
 | GET | `/ui/inbox` | approvals, conflicts, commitments and due tasks in one queue (loopback) |
 | GET | `/ui/tasks` | tasks grouped by due date (loopback) |
+| POST | `/ui/task-plans` | propose a local task plan for approval (`csrf`, `submission`, `titles`, 1–10 lines up to 120 characters each) |
 | POST | `/ui/tasks` | create a task (`csrf`, `title`, optional `due`) |
 | POST | `/ui/tasks/{id}` | complete or reopen a task (`csrf`, `action`) |
 | GET | `/ui/proactivity` | weekly transparency report (loopback) |
 | GET | `/ui/commitments` | commitment list with inline decisions (loopback) |
+| POST | `/ui/commitments` | propose an inactive commitment (`csrf`, `description`, `direction`, optional `counterparty` and `due`) |
 | POST | `/ui/commitments/{id}` | confirm, snooze, complete or drop (`csrf`, `action`) |
 | GET | `/ui/approvals` | approvals page (loopback) |
 | POST | `/ui/approvals/{id}` | approve/reject a run (`csrf` form field) |
 | GET | `/ui/runs` | run history with state filter (loopback) |
 | GET | `/ui/runs/{id}` | run detail, step hashes, and ledger verification (loopback) |
 | GET | `/ui/facts` | memory workbench grouped by subject, with `q` search (loopback) |
+| POST | `/ui/facts` | save a normal text fact (`csrf`, `subject_type`, `subject_id`, `predicate`, `value`) |
 | POST | `/ui/facts/{id}` | pin, archive, restore or set importance (`csrf`, `action`) |
 | GET | `/ui/connections` | connector status, last sync and errors (loopback) |
 | POST | `/ui/connectors/{id}` | `connect` a mock provider, `authorize` an OAuth provider (303 to its consent URL), or `sync` a connected one (`csrf`, `action`) |

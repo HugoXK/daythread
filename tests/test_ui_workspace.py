@@ -288,6 +288,71 @@ class MemoryPageTest(WorkspaceTest):
         self.assertIn("Restore", body)
 
 
+class ProposalTest(WorkspaceTest):
+    def test_propose_commitment_before_confirming(self):
+        path = "/ui/commitments"
+        csrf = self.csrf(path)
+        fields = {"csrf": csrf, "description": "准备发布", "direction": "inbound",
+                  "counterparty": "小王", "due": "2099-03-01"}
+        for key, value in (("due", "2099-02-30"), ("direction", "unknown"),
+                           ("description", " "), ("due", "2001-01-01")):
+            self.assertEqual(self.post(path, {**fields, key: value})[0], 400)
+        self.assertEqual(commitments.list_commitments(self.conn), [])
+        self.assertEqual(self.post(path, fields)[0], 303)
+        item, = commitments.list_commitments(self.conn)
+        self.assertEqual(item["status"], "proposed")
+        self.assertEqual(item["direction"], "inbound")
+        self.assertIn("准备发布", self.get(path)[2])
+        self.assertEqual(self.post(path + "/" + item["id"],
+                                   {"csrf": csrf, "action": "confirm"})[0], 303)
+        self.assertEqual(commitments.list_commitments(self.conn)[0]["status"], "active")
+
+    def test_plan_approval_and_replay(self):
+        form = self.get("/ui/tasks")[2]
+        key = re.search(r'name="submission" value="([a-f0-9]+)"', form).group(1)
+        path = "/ui/task-plans"
+        fields = {"csrf": self.csrf("/ui/tasks"), "submission": key,
+                  "titles": "写测试\r\n\n检查结果", "tool": "message.send"}
+        for titles in (" ", "a\n" * 11, "z" * 121):
+            self.assertEqual(self.post(path, {**fields, "titles": titles})[0], 400)
+        self.assertEqual(self.post(path, fields)[0], 303)
+        status, headers, _ = self.post(path, fields)
+        self.assertEqual(status, 303)
+        run, = runtime.list_runs(self.conn)
+        self.assertEqual(run["state"], "pending_approval")
+        self.assertEqual(headers["Location"], "/ui/approvals#review-" + run["id"])
+        self.assertEqual(tasks.list_tasks(self.conn), [])
+        self.assertIn('id="review-' + run["id"] + '"', self.get("/ui/approvals")[2])
+        self.assertEqual(self.post("/ui/approvals/" + run["id"],
+                                   {"csrf": fields["csrf"], "decision": "approve"})[0], 303)
+        self.assertEqual(self.post(path, fields)[1]["Location"], "/ui/runs/" + run["id"])
+        rows = tasks.list_tasks(self.conn)
+        self.assertCountEqual([t["title"] for t in rows], ["写测试", "检查结果"])
+        self.assertTrue(all(t["source_run"] == run["id"] for t in rows))
+
+    def test_rejected_plan_never_creates_tasks(self):
+        csrf = self.csrf("/ui/tasks")
+        fields = {"csrf": csrf, "submission": "a" * 32, "titles": "One\nTwo"}
+        self.assertEqual(self.post("/ui/task-plans", fields)[0], 303)
+        run, = runtime.list_runs(self.conn)
+        self.assertEqual(self.post("/ui/approvals/" + run["id"],
+                                   {"csrf": csrf, "decision": "reject"})[0], 303)
+        self.assertEqual(self.post("/ui/task-plans", fields)[0], 303)
+        self.assertEqual(runtime.get_run(self.conn, run["id"])["state"], "rejected")
+        self.assertEqual(tasks.list_tasks(self.conn), [])
+
+    def test_proposal_guards(self):
+        paths = ("/ui/task-plans", "/ui/commitments")
+        for path in paths:
+            self.assertEqual(self.post(path, {})[0], 403)
+        set_setting(self.conn, "api.ui_enabled", "0")
+        self.conn.commit()
+        for path in paths:
+            self.assertEqual(self.post(path, {})[0], 404)
+        self.assertEqual(runtime.list_runs(self.conn), [])
+        self.assertEqual(commitments.list_commitments(self.conn), [])
+
+
 class CommitmentsPageTest(WorkspaceTest):
     def test_confirm_snooze_complete_and_drop(self):
         item = commitments.propose(

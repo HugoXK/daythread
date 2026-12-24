@@ -103,9 +103,11 @@ def propose(
         SELECT * FROM commitments
         WHERE description = ? AND COALESCE(counterparty, '') = COALESCE(?, '')
           AND COALESCE(due_at, '') = COALESCE(?, '')
+          AND direction = ? AND sensitivity = ?
+          AND status NOT IN ('done', 'dropped')
         LIMIT 1
         """,
-        (description, counterparty, stored_due),
+        (description, counterparty, stored_due, direction, sensitivity),
     ).fetchone()
     if existing:
         return _row(existing)

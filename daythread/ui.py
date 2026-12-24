@@ -2215,7 +2215,7 @@ _TODAY_JS = """
 
 _APPROVALS_JS = """
 (function () {
-  var rows = Array.prototype.slice.call(document.querySelectorAll('[data-run]'));
+  var rows = Array.prototype.slice.call(document.querySelectorAll('li[data-run]'));
   if (!rows.length) { return; }
   var index = 0;
   function select(next) {
@@ -2224,18 +2224,27 @@ _APPROVALS_JS = """
     rows[index].focus();
   }
   function decide(decision) {
+    if (index < 0) { return; }
     var form = rows[index].querySelector('form');
     form.querySelector('input[name="decision"]').value = decision;
     form.submit();
   }
   document.addEventListener('keydown', function (event) {
+    if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) { return; }
     var key = event.key;
     if (key === 'j') { event.preventDefault(); select(index + 1); }
     else if (key === 'k') { event.preventDefault(); select(index - 1); }
     else if (key === 'a') { event.preventDefault(); decide('approve'); }
     else if (key === 'r') { event.preventDefault(); decide('reject'); }
   });
-  select(0);
+  var requested = document.getElementById(location.hash.slice(1));
+  var target = rows.indexOf(requested);
+  if (location.hash && target < 0) {
+    rows.forEach(function (row) { row.classList.remove('sel'); });
+    index = -1;
+  } else {
+    select(Math.max(0, target));
+  }
 })();
 """
 
@@ -3281,6 +3290,17 @@ def tasks_page(
              ("Other open", counts["open"] - counts["today"] - counts["overdue"], "stone")],
         ),
         _task_form(csrf, "/ui/tasks"),
+        '<details class="panel task-create-panel" id="task-plan">'
+        '<summary>Plan several tasks</summary>'
+        '<form class="filters" method="post" action="/ui/task-plans">{csrf}'
+        '<input type="hidden" name="submission" value="{submission}">'
+        '<label class="field">One task per line (up to 10, 120 characters each)'
+        '<textarea name="titles" rows="5" maxlength="1210" required></textarea></label>'
+        '<button type="submit">Review plan</button></form>'
+        '<p class="muted">Only approved plans create local tasks. '
+        'Review the proposed changes before approving.</p></details>'.format(
+            csrf=_csrf_field(csrf), submission=secrets.token_hex(16),
+        ),
         empty,
         "".join(sections)
         or '<p class="muted">Nothing open. Add a task above.</p>',
@@ -5266,6 +5286,17 @@ def commitments_page(
         'Inbox <span aria-hidden="true">→</span></a></div></header>',
         _controls_banner(conn),
         _embed_banner(embed_token),
+        '<section class="panel" aria-labelledby="new-commitment">'
+        '<h2 id="new-commitment">Propose a commitment</h2>'
+        '<form class="filters" method="post" action="/ui/commitments">{csrf}'
+        '<label>Direction <select name="direction"><option value="outbound">I owe</option>'
+        '<option value="inbound">I expect</option></select></label>'
+        '<label>Description <input name="description" required maxlength="500"></label>'
+        '<label>With <input name="counterparty" maxlength="120"></label>'
+        '<label>Due <input type="date" name="due"></label>'
+        '<button type="submit">Propose</button></form></section>'.format(
+            csrf=_csrf_field(csrf),
+        ),
         "".join(sections)
         or '<section class="commitment-section">'
         '<ul class="plain" data-commitments>'
@@ -5322,7 +5353,7 @@ def approvals_page(
                 ),
             )
         rows.append(
-            '<li class="row{selected}" data-run="{run_id}" tabindex="-1" aria-label="{label}">'
+            '<li class="row{selected}" id="review-{run_id}" data-run="{run_id}" tabindex="-1" aria-label="{label}">'
             '<p class="card-meta">'
             '<span class="badge {rcls}">{risk}</span>'
             "<time>{created}</time></p>"
@@ -5354,7 +5385,7 @@ def approvals_page(
         decision = (
             '<p class="card" role="status" aria-live="polite" aria-atomic="true" '
             'tabindex="-1" autofocus data-decision="{outcome}" data-run="{run}">'
-            "{verb} run <code>{run}</code>. {next}</p>"
+            '{verb} run <code>{run}</code>. <a href="/ui/runs/{run}">View outcome</a> {next}</p>'
         ).format(
             outcome=esc(decided),
             run=esc(decided_run),

@@ -648,6 +648,9 @@ def _make_handler(
                         page_nonce,
                     )
                     return
+                if method == "POST" and path in ("/ui/task-plans", "/ui/commitments"):
+                    self._handle_ui_proposal(path, conn, request_id)
+                    return
                 if path == "/ui/tasks" and method == "POST":
                     self._handle_ui_task_create(conn, request_id)
                     return
@@ -2114,6 +2117,60 @@ def _make_handler(
             if request_id:
                 self.send_header("X-Request-Id", request_id)
             self.end_headers()
+
+        def _handle_ui_proposal(self, path: str, conn, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id)
+            if form is None:
+                return
+
+            def field(name: str) -> str:
+                return (form.get(name) or [""])[-1].strip()
+
+            try:
+                if path == "/ui/commitments":
+                    description = field("description")
+                    party = field("counterparty")
+                    due = field("due")
+                    if len(description) > 500 or len(party) > 120:
+                        raise ValueError("Description or counterparty is too long")
+                    if due and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", due):
+                        raise ValueError("Use YYYY-MM-DD for the due date")
+                    if due:
+                        datetime.strptime(due, "%Y-%m-%d")
+                    commitments.propose(
+                        conn, description, counterparty=party or None,
+                        direction=field("direction"), due_at=due or None,
+                    )
+                    self._redirect("/ui/commitments", request_id)
+                    return
+
+                titles = [" ".join(line.split()) for line in field("titles").splitlines()
+                          if line.strip()]
+                if not 1 <= len(titles) <= 10 or any(len(t) > 120 for t in titles):
+                    raise ValueError("Enter 1 to 10 tasks, each up to 120 characters")
+                key = field("submission")
+                if not re.fullmatch("[0-9a-f]{32}", key):
+                    raise ValueError("Reload Tasks and submit again")
+                steps = [
+                    {"id": "s{}".format(i), "tool": "task.create", "args": {"title": title}}
+                    for i, title in enumerate(titles, 1)
+                ]
+                digest = hashlib.sha256("\n".join(titles).encode()).hexdigest()
+                run = runtime.propose_plan(
+                    conn, home, steps, intent="Create {} local tasks".format(len(steps)),
+                    force_approval=True, taint="untrusted",
+                    idempotency_key="ui-tasks:{}:{}".format(key, digest),
+                )
+            except ValueError as exc:
+                self._problem_page(error_for_code("validation_error", str(exc)), request_id)
+                return
+            target = "/ui/runs/" + run["id"]
+            if run["state"] == "pending_approval":
+                target = "/ui/approvals#review-" + run["id"]
+            self._redirect(target, request_id)
 
         def _handle_ui_task_create(self, conn, request_id: str) -> None:
             if not _ui_enabled(conn):
