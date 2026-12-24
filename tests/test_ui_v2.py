@@ -192,7 +192,9 @@ class TodayHero(UiV2Test):
         self.assertIn('href="#event-0"', page)
         self.assertIn('id="event-0"', page)
         self.assertIn("Event 0", page)
-        self.assertNotIn("Event 1", page)
+        agenda = page.split('<ul class="agenda">', 1)[1].split("</ul>", 1)[0]
+        self.assertIn("Event 0", agenda)
+        self.assertNotIn("Event 1", agenda)
 
     def test_inline_capture_and_due_today_summary(self):
         self._task()
