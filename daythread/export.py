@@ -46,6 +46,7 @@ def export_json(
             "SELECT * FROM facts{} ORDER BY updated_at DESC".format(where)
         ).fetchall():
             item = row_to_dict(row)
+            memory.decrypt_fact_columns(conn, item)
             item["object"] = json_load(item["object"])
             item["provenance"] = json_load(item["provenance"])
             facts.append(item)

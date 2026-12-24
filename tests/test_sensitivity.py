@@ -28,9 +28,9 @@ class SensitivityTest(unittest.TestCase):
         self.assertEqual(len(memory.list_facts(self.conn)), 1)
         self.assertEqual(len(memory.list_facts(self.conn, include_sensitive=True)), 2)
         self.assertEqual(memory.search_facts(self.conn, "secret-value"), [])
+        # Encrypted fact text is not in FTS; --include-sensitive may miss it.
         self.assertEqual(
-            len(memory.search_facts(self.conn, "secret-value", include_sensitive=True)),
-            1,
+            memory.search_facts(self.conn, "secret-value", include_sensitive=True), []
         )
 
     def test_export_hides_sensitive_by_default(self):
@@ -39,6 +39,7 @@ class SensitivityTest(unittest.TestCase):
         self.assertNotIn("secret-value", json.dumps(data))
         full = export.export_json(self.conn, include_sensitive=True)
         self.assertEqual(len(full["facts"]), 2)
+        self.assertIn("secret-value", json.dumps(full))
         markdown = export.export_markdown(self.conn)
         self.assertNotIn("secret-value", markdown)
 

@@ -46,8 +46,8 @@
 # messages; no error was added or fixed here.
 daythread/policy.py:231:override  # owner=HugoXK issue=#66
 daythread/policy.py:250:call-arg  # owner=HugoXK issue=#66
-daythread/memory.py:827:var-annotated  # owner=HugoXK issue=#66
-daythread/memory.py:1573:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:1573:return-value  # owner=HugoXK issue=#66
-daythread/memory.py:1627:arg-type  # owner=HugoXK issue=#66
-daythread/memory.py:1627:return-value  # owner=HugoXK issue=#66
+daythread/memory.py:982:var-annotated  # owner=HugoXK issue=#66
+daythread/memory.py:1728:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:1728:return-value  # owner=HugoXK issue=#66
+daythread/memory.py:1782:arg-type  # owner=HugoXK issue=#66
+daythread/memory.py:1782:return-value  # owner=HugoXK issue=#66
