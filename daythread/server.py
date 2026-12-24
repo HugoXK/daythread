@@ -368,6 +368,12 @@ def _make_handler(
         sse_audit if sse_audit is not None else {"count": 0}
     )
     csrf_secret = secrets.token_hex(32)
+    proxy_key = os.environ.get("DAYTHREAD_UI_PROXY_KEY", "")
+    if proxy_key:
+        if not re.fullmatch("[0-9a-f]{64}", proxy_key):
+            raise ValueError("DAYTHREAD_UI_PROXY_KEY requires 64 lowercase hex characters")
+        # Remote pages must never receive the API credential.
+        ui_embed_token = False
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "daythread/{}".format(__version__)
@@ -399,6 +405,10 @@ def _make_handler(
                 if not self._host_allowed(conn):
                     self._problem(error_for_code("invalid_host"), request_id)
                     return
+                if path == "/ui" or path.startswith("/ui/") or path == "/ui-sw.js":
+                    if not self._ui_access_allowed():
+                        self._problem(error_for_code("unauthorized", "Use the authenticated UI proxy"), request_id)
+                        return
                 if path == "/v1/health":
                     payload = {"ok": True, "version": __version__}
                     try:
@@ -1803,6 +1813,25 @@ def _make_handler(
                         signature=replay_signature,
                     )
             raise error_for_code("not_found", path)
+
+        def _ui_access_allowed(self) -> bool:
+            # In proxy mode every request must come through the authenticated
+            # ingress. Never grant access based on a forwarded client address.
+            if proxy_key:
+                keys = self.headers.get_all("X-Daythread-Proxy-Key", [])
+                return (len(keys) == 1 and keys[0].isascii()
+                        and hmac.compare_digest(keys[0], proxy_key))
+            hosts = self.headers.get_all("Host", [])
+            return (
+                len(hosts) == 1
+                and _hostname(hosts[0]).lower() in ("127.0.0.1", "localhost", "::1")
+                and self.client_address[0] in ("127.0.0.1", "::1")
+                and not any(
+                    name.lower() in ("forwarded", "x-real-ip", "x-daythread-proxy-key")
+                    or name.lower().startswith("x-forwarded-")
+                    for name in self.headers
+                )
+            )
 
         def _host_allowed(self, conn) -> bool:
             header = self.headers.get("Host", "")

@@ -6,6 +6,7 @@ rendered affordance and the effect of submitting it.
 """
 
 import json
+import os
 import re
 import tempfile
 import unittest
@@ -49,11 +50,12 @@ class WorkspaceTest(unittest.TestCase):
         except urllib.error.HTTPError as exc:
             return exc.code, dict(exc.headers), exc.read().decode("utf-8")
 
-    def post(self, path, fields):
+    def post(self, path, fields, headers=None):
         data = urllib.parse.urlencode(fields).encode("utf-8")
         request = urllib.request.Request(
             "http://127.0.0.1:{}{}".format(self.server.port, path),
             data=data,
+            headers=headers or {},
             method="POST",
         )
         try:
@@ -74,6 +76,40 @@ class WorkspaceTest(unittest.TestCase):
             for item in connectors.list_connectors(self.conn)
             if item["id"] == connector_id
         )
+
+
+class OperatorAccessTest(WorkspaceTest):
+    def test_allowlisted_host_alone_does_not_open_ui(self):
+        set_setting(self.conn, "api.allowed_hosts", "127.0.0.1,operator.example")
+        self.conn.commit()
+        csrf = self.csrf("/ui/tasks")
+        for headers in ({"Host": "operator.example"}, {"Forwarded": "proto=https"},
+                        {"X-Forwarded-For": "127.0.0.1"}, {"X-Real-IP": "127.0.0.1"}):
+            for path in ("/ui", "/ui/tasks", "/ui-sw.js", "/ui/offline"):
+                self.assertEqual(self.get(path, headers)[0], 401)
+            self.assertEqual(self.post("/ui/tasks", {"csrf": csrf, "title": "blocked"},
+                                       headers)[0], 401)
+        self.assertEqual(tasks.list_tasks(self.conn), [])
+        self.assertEqual(self.get("/v1/health", {"Host": "operator.example"})[0], 200)
+
+    def test_proxy_requires_key_and_csrf_and_never_embeds_token(self):
+        self.server.stop()
+        key = os.urandom(32).hex()
+        with mock.patch.dict(os.environ, DAYTHREAD_UI_PROXY_KEY=key):
+            self.server = ApiServer(self.home, self.db_path, port=0, ui_embed_token=True).start()
+        self.assertEqual(self.get("/ui")[0], 401)
+        self.assertEqual(self.get("/ui", {"X-Daythread-Proxy-Key": "wrong"})[0], 401)
+        headers = {"X-Daythread-Proxy-Key": key, "X-Forwarded-Proto": "https"}
+        status, _, page = self.get("/ui", headers)
+        self.assertEqual(status, 200)
+        self.assertNotIn(key, page)
+        self.assertNotIn(self.server.token, page)
+        fields = {"title": "authorized"}
+        self.assertEqual(self.post("/ui/tasks", fields, headers)[0], 403)
+        fields["csrf"] = re.search(r'name="csrf" value="([^"]+)"', page).group(1)
+        self.assertEqual(self.post("/ui/tasks", fields, headers)[0], 303)
+        self.assertEqual(tasks.list_tasks(self.conn)[0]["title"], "authorized")
+        self.assertEqual(self.get("/v1/tasks", headers)[0], 401)
 
 
 class TasksPageTest(WorkspaceTest):

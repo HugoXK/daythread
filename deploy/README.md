@@ -17,6 +17,28 @@ sudo chown root:www-data /etc/nginx/daythread.htpasswd
 sudo chmod 640 /etc/nginx/daythread.htpasswd
 ```
 
+By default the UI requires a loopback peer and local Host with no forwarding
+headers. A Docker bridge counts as remote. For Docker UI or reverse proxy
+access, configure a separate proxy key and restart the server. The key
+authenticates the proxy to Daythread. Nginx still authenticates the user.
+In this mode direct UI access is disabled and API token embedding is off.
+
+Generate a key once, store it in the service secret manager, and set
+`DAYTHREAD_UI_PROXY_KEY` in the server environment (or the Compose shell).
+Install the same key on the proxy. Run these commands without shell tracing
+and keep the generated file out of source control and logs.
+
+```bash
+export DAYTHREAD_UI_PROXY_KEY="$(openssl rand -hex 32)"
+printf 'proxy_set_header X-Daythread-Proxy-Key "%s";\n' "$DAYTHREAD_UI_PROXY_KEY" |
+  sudo sh -c 'umask 077 && cat > /etc/nginx/daythread-proxy-key.conf'
+```
+
+Keep the upstream on loopback or a private protected connection. Never
+forward a browser-supplied key. A proxy that rewrites the Host to localhost
+and strips forwarding headers looks identical to a local client without the
+key configured. Rotate both copies together and reload both services.
+
 Set the allowed hosts in the same Daythread home as the running server:
 
 ```bash
