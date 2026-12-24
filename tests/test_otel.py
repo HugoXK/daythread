@@ -1394,10 +1394,6 @@ class OtelSelfTestTest(unittest.TestCase):
         self.assertNotIn("acme", out)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class EchoUsageProvider:
     name = "echo"
     local = True
@@ -1765,3 +1761,33 @@ class OtelFamilySpansTest(unittest.TestCase):
             "redacted",
         ):
             self.assertIn(term, docs)
+
+    def test_zero_ratio_keeps_family_root_and_samples_out_child(self):
+        set_setting(self.conn, "otel.sample_ratio", "0")
+        self.conn.commit()
+        payload = {"value": [{"title": "hello"}]}
+        webhook.ingest(self.conn, "generic", payload, dedupe_key="evt-root")
+        with otel.span(
+            self.conn,
+            "run",
+            trace_id=TRACE_ID,
+            parent_span_id=None,
+            attributes={"run.id": "run-1"},
+        ):
+            webhook.ingest(self.conn, "generic", payload, dedupe_key="evt-child")
+        spans = self._spans()
+        self.assertEqual(
+            sorted(span["name"] for span in spans), ["run", "webhook.ingest"]
+        )
+        root = [span for span in spans if span["name"] == "webhook.ingest"][0]
+        self.assertIsNone(root["parent_span_id"])
+        self.assertEqual(root["attributes"]["webhook.source"], "generic")
+        self.assertNotIn("hello", json.dumps(spans))
+        self.assertEqual(obs.snapshot(self.conn).get(otel.SPANS_RECORDED), 2.0)
+        self.assertEqual(
+            obs.snapshot(self.conn).get(otel.SPANS_SAMPLED_OUT), 1.0
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()
