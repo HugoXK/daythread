@@ -1,7 +1,8 @@
 # Local tracing and opt-in OTLP export
 
-Daythread can record local spans for runs, steps, tools, policy evaluations and
-approval waits. Sampling can reduce which child spans are written while always
+Daythread can record local spans for runs, steps, tools, policy evaluations,
+approval waits, model calls, connector sync/actions, webhook ingestion and
+backup relay sync. Sampling can reduce which child spans are written while always
 keeping run roots and error spans. Spans stay in the local `events` ledger until
 an explicit, opt-in flush sends a bounded batch over OTLP/HTTP JSON. There is no
 background exporter, automatic flush or third-party dependency. Span data uses
@@ -13,7 +14,7 @@ Every span has these fields:
 
 | Field | Meaning |
 |---|---|
-| `name` | `run`, `step`, `tool`, `policy.evaluate` or `approval.wait`. |
+| `name` | `run`, `step`, `tool`, `policy.evaluate`, `approval.wait`, `model.chat`, `connector.sync`, `connector.action`, `webhook.ingest`, `sync.push` or `sync.pull`. |
 | `trace_id` | 32 lowercase hex characters; the run's existing `runs.trace_id`. It is never regenerated inside a run. |
 | `span_id` | 16 lowercase hex characters from `os.urandom`; no clock is used. |
 | `parent_span_id` | 16 lowercase hex characters, or `None` for the run root. |
@@ -26,11 +27,16 @@ Parent links are carried by a `contextvars` context manager and
 `current_span()`. The run span is the root; step spans are children of the run;
 tool spans are children of their step; `policy.evaluate` spans are children of
 the current step, or of the run when no step is active; `approval.wait` spans
-are children of the run. Nested spans close in LIFO order. A span created with
-no active trace context is not recorded; when tracing is enabled it is counted
-in `otel.spans_dropped`.
+are children of the run. Family spans nest under the current span when one is
+active. With no active span, `family_span()` starts a standalone root: it
+allocates a fresh 32-hex trace id, sets `parent_span_id` to `None`, and is
+always recorded even when `otel.sample_ratio` is below 1. A span created
+directly through `span()` with no active trace context is not recorded; when
+tracing is enabled it is counted in `otel.spans_dropped`. Nested spans close
+in LIFO order.
 
-Slice 1 emits only these families:
+The original slice 1 families, plus the model, connector, webhook and relay
+families, are:
 
 - `run`: opened when the run is proposed and closed when it reaches a terminal
   state. Its `run.id` attribute identifies it.
@@ -40,16 +46,29 @@ Slice 1 emits only these families:
   `policy.decision` and `policy.rule_id`.
 - `approval.wait`: the propose-to-approve/reject interval, with
   `approval.state`.
-
-`model.chat`, `connector.*`, `webhook.ingest` and `sync.*` spans are not part of
-this slice.
+- `model.chat`: one per `ModelGateway.chat` call, with `model.provider` and the
+  response's `tokens.in`/`tokens.out`; `run.id`/`step.id` are added when the call
+  supplied them. `ask_structured` routes through `chat` and gets the same span;
+  `stream` is not wrapped.
+- `connector.sync`: one per `connectors.sync` call, with `connector.id`.
+- `connector.action`: one per `connectors.call_action` call, with
+  `connector.id` and `connector.action`; arguments and results are never
+  attributes.
+- `webhook.ingest`: one per accepted `webhook.ingest` call, with
+  `webhook.source`; the span opens after source validation and the duplicate
+  lookup, so an invalid source or a duplicate call writes no span row.
+- `sync.push`/`sync.pull`: one per backup relay `sync.push` or `sync.pull`
+  call, with `sync.direction` set to `push` or `pull`; relay URLs and tokens
+  are never attributes. CLI calls normally run without an active span, so these
+  are standalone roots.
 
 ## Attributes and redaction
 
 Only these attribute keys can be recorded: `run.id`, `step.id`, `step.kind`,
 `step.seq`, `tool.name`, `policy.risk`, `policy.decision`, `policy.rule_id`,
 `approval.state`, `approval.required`, `taint`, `status`, `error.class`,
-`duration_ms`, `tokens.in`, `tokens.out` and `cost.usd`.
+`duration_ms`, `tokens.in`, `tokens.out`, `cost.usd`, `model.provider`,
+`connector.id`, `connector.action`, `webhook.source` and `sync.direction`.
 
 Unknown keys are dropped and counted in `otel.attributes_dropped`. Free-text
 keys such as `prompt`, `message`, `content`, `body`, `text`, `title`, `note`
@@ -232,5 +251,7 @@ status and allowlisted attributes; a run without spans exits 0 and prints
 - The runtime's step execution path is instrumented for both sequential and
   parallel workers. A context does not automatically cross into threads that a
   tool starts itself.
+- Model, connector, webhook and relay family spans do not create a run; with no
+  active span they are standalone roots (see `## Span model`).
 - Span ids use `os.urandom` and timestamps use `time.time_ns`; durations are
   non-negative.

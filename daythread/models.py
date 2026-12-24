@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterator, List, Optional
 from uuid import uuid4
 
-from . import __version__, controls, crypto, ledger, net, obs
+from . import __version__, controls, crypto, ledger, net, obs, otel
 from .db import canonical, get_setting, json_load, set_setting, utc_now
 from .errors import BudgetExceededError, EgressDenied, ProviderError, ValidationError
 
@@ -1813,6 +1813,45 @@ class ModelGateway:
             obs.incr(self.conn, "model.route.degraded")
 
     def chat(
+        self,
+        messages: List[Dict[str, str]],
+        task: str = "chat",
+        use_cache: bool = True,
+        max_tokens: Optional[int] = None,
+        run_id: Optional[str] = None,
+        step_id: Optional[str] = None,
+        sensitivity: str = "normal",
+        response_format: Optional[Dict[str, Any]] = None,
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> ModelResponse:
+        attributes: Dict[str, Any] = {}
+        if run_id is not None:
+            attributes["run.id"] = run_id
+        if step_id is not None:
+            attributes["step.id"] = step_id
+        with otel.family_span(
+            self.conn, "model.chat", attributes=attributes
+        ) as span:
+            response = self._chat(
+                messages,
+                task=task,
+                use_cache=use_cache,
+                max_tokens=max_tokens,
+                run_id=run_id,
+                step_id=step_id,
+                sensitivity=sensitivity,
+                response_format=response_format,
+                tools=tools,
+            )
+            if span is not None:
+                span.set_attribute("model.provider", response.provider)
+                if response.prompt_tokens is not None:
+                    span.set_attribute("tokens.in", response.prompt_tokens)
+                if response.completion_tokens is not None:
+                    span.set_attribute("tokens.out", response.completion_tokens)
+            return response
+
+    def _chat(
         self,
         messages: List[Dict[str, str]],
         task: str = "chat",

@@ -14,9 +14,25 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-from daythread import cli, compliance, controls, crypto, ledger, obs, otel, runtime
+from daythread import (
+    cli,
+    compliance,
+    connectors,
+    controls,
+    crypto,
+    identity,
+    ledger,
+    memory,
+    models,
+    obs,
+    otel,
+    relay,
+    runtime,
+    sync,
+    webhook,
+)
 from daythread.db import canonical, connect, init_db, set_setting
-from daythread.errors import EgressDenied, ValidationError
+from daythread.errors import EgressDenied, ProviderError, ValidationError
 
 TRACE_ID = "a" * 32
 HEX16 = re.compile(r"^[0-9a-f]{16}$")
@@ -1380,3 +1396,372 @@ class OtelSelfTestTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class EchoUsageProvider:
+    name = "echo"
+    local = True
+
+    def complete(self, model, messages, temperature, max_tokens):
+        return models.ModelResponse(
+            "ok", "echo", model, prompt_tokens=7, completion_tokens=3
+        )
+
+
+class OtelFamilySpansTest(unittest.TestCase):
+    """#762: model, connector, webhook and relay family spans."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.home = Path(self.tmp.name)
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        set_setting(self.conn, "otel.enabled", "true")
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _spans(self, conn=None):
+        conn = self.conn if conn is None else conn
+        rows = conn.execute(
+            "SELECT payload FROM events WHERE source = 'otel' AND type = 'span' "
+            "ORDER BY rowid"
+        ).fetchall()
+        return [json.loads(row["payload"]) for row in rows]
+
+    def _rss_connector(self):
+        feed = self.home / "feed.xml"
+        feed.write_text(
+            '<?xml version="1.0"?><rss version="2.0"><channel><title>T</title>'
+            "<item><title>One</title><guid>1</guid><link>http://example.test/1</link>"
+            "<description>Hello</description></item></channel></rss>",
+            encoding="utf-8",
+        )
+        set_setting(self.conn, "connector.local.rss.path", str(feed))
+        connectors.connect(self.conn, "local.rss")
+        connectors.sync(self.conn, "local.rss")
+        return feed
+
+    def test_model_chat_span_nests_under_current_span_and_records_usage(self):
+        set_setting(self.conn, "model.provider", "echo")
+        self.conn.commit()
+        gateway = models.ModelGateway(self.conn, {"echo": EchoUsageProvider()})
+        with otel.span(
+            self.conn,
+            "run",
+            trace_id=TRACE_ID,
+            parent_span_id=None,
+            attributes={"run.id": "run-1"},
+        ) as run:
+            response = gateway.chat(
+                [{"role": "user", "content": "hello"}],
+                use_cache=False,
+                run_id="run-1",
+                step_id="s1",
+            )
+        self.assertEqual(response.provider, "echo")
+        self.assertEqual(response.prompt_tokens, 7)
+        self.assertEqual(response.completion_tokens, 3)
+        spans = [span for span in self._spans() if span["name"] == "model.chat"]
+        self.assertEqual(len(spans), 1)
+        span = spans[0]
+        self.assertEqual(span["trace_id"], run.trace_id)
+        self.assertEqual(span["parent_span_id"], run.span_id)
+        attrs = span["attributes"]
+        self.assertEqual(attrs["model.provider"], "echo")
+        self.assertEqual(attrs["tokens.in"], 7)
+        self.assertEqual(attrs["tokens.out"], 3)
+        self.assertEqual(attrs["run.id"], "run-1")
+        self.assertEqual(attrs["step.id"], "s1")
+        self.assertNotIn("hello", json.dumps(spans))
+        # A call with no run_id still nests when a span is active, but carries
+        # no invented run/step ids.
+        with otel.span(
+            self.conn, "run", trace_id="b" * 32, parent_span_id=None
+        ) as second_run:
+            gateway.chat(
+                [{"role": "user", "content": "hello"}], use_cache=False
+            )
+        second = [
+            span
+            for span in self._spans()
+            if span["name"] == "model.chat" and span["trace_id"] == second_run.trace_id
+        ]
+        self.assertEqual(len(second), 1)
+        self.assertNotIn("run.id", second[0]["attributes"])
+        self.assertNotIn("step.id", second[0]["attributes"])
+
+    def test_connector_sync_and_action_spans_nest_under_tool_span(self):
+        self._rss_connector()
+        with otel.span(
+            self.conn,
+            "tool",
+            trace_id=TRACE_ID,
+            parent_span_id=None,
+            attributes={"tool.name": "connector.test"},
+        ) as tool:
+            connectors.connect(self.conn, "mock.gcal")
+            connectors.sync(self.conn, "mock.gcal")
+            result = connectors.call_action(
+                self.conn, None, "local.rss", "list_entries", {}
+            )
+            with self.assertRaises(ValidationError):
+                connectors.call_action(
+                    self.conn,
+                    None,
+                    "local.rss",
+                    "no_such_action",
+                    {"token": "SECRET_ARG"},
+                )
+        self.assertEqual(result["result"]["count"], 1)
+        spans = self._spans()
+        children = [span for span in spans if span["parent_span_id"] == tool.span_id]
+        syncs = [span for span in children if span["name"] == "connector.sync"]
+        actions = [span for span in children if span["name"] == "connector.action"]
+        self.assertEqual(len(syncs), 1)
+        self.assertEqual(syncs[0]["attributes"]["connector.id"], "mock.gcal")
+        self.assertEqual(len(actions), 2)
+        ok = [span for span in actions if span["status"] == "ok"][0]
+        err = [span for span in actions if span["status"] == "error"][0]
+        self.assertEqual(ok["attributes"]["connector.id"], "local.rss")
+        self.assertEqual(ok["attributes"]["connector.action"], "list_entries")
+        self.assertEqual(err["error_class"], "ValidationError")
+        self.assertNotIn("SECRET_ARG", json.dumps(spans))
+        self.assertNotIn("count", json.dumps(spans))
+
+    def test_webhook_ingest_standalone_root_span(self):
+        payload = {"value": [{"title": "hello"}]}
+        first = webhook.ingest(
+            self.conn, "generic", payload, dedupe_key="evt-1"
+        )
+        second = webhook.ingest(
+            self.conn, "generic", payload, dedupe_key="evt-1"
+        )
+        self.assertTrue(second["duplicate"])
+        self.assertEqual(second["event_id"], first["event_id"])
+        spans = [span for span in self._spans() if span["name"] == "webhook.ingest"]
+        self.assertEqual(len(spans), 1)
+        span = spans[0]
+        self.assertIsNone(span["parent_span_id"])
+        self.assertRegex(span["trace_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(span["attributes"]["webhook.source"], "generic")
+        self.assertNotIn("hello", json.dumps(spans))
+
+    @unittest.skipUnless(crypto.HAVE_CRYPTO, "cryptography is not installed")
+    def test_sync_push_and_pull_standalone_root_spans(self):
+        root = self.home / "relay-test"
+        home_a = root / "a"
+        home_b = root / "b"
+        home_a.mkdir(parents=True)
+        home_b.mkdir(parents=True)
+        conn_a = connect(home_a / "daythread.db")
+        conn_b = connect(home_b / "daythread.db")
+        init_db(conn_a)
+        init_db(conn_b)
+        server = None
+        try:
+            for conn in (conn_a, conn_b):
+                set_setting(conn, "otel.enabled", "true")
+                set_setting(conn, "net.allow_private", "1")
+                set_setting(conn, "net.allow_http", "1")
+                conn.commit()
+            memory.add_fact(conn_a, "person", "maya", "role", "co-founder")
+            dev_a = identity.init_identity(conn_a, home_a, name="a")
+            dev_b = identity.init_identity(conn_b, home_b, name="b")
+            server = relay.RelayServer(
+                root / "relay",
+                token="relay-token",
+                port=0,
+                trusted_devices={
+                    dev_a["device_id"]: dev_a["public_key"],
+                    dev_b["device_id"]: dev_b["public_key"],
+                },
+            ).start()
+            pushed = sync.push(
+                conn_a,
+                home_a,
+                "correct horse",
+                server.url,
+                "relay-token",
+                remote_device="device-a",
+            )
+            pulled = sync.pull(
+                conn_b,
+                home_b,
+                "correct horse",
+                server.url,
+                "relay-token",
+                remote_device="device-a",
+            )
+            self.assertEqual(pushed["device_id"], "device-a")
+            self.assertEqual(pulled["facts"], 1)
+            push_spans = [
+                span for span in self._spans(conn_a) if span["name"] == "sync.push"
+            ]
+            pull_spans = [
+                span for span in self._spans(conn_b) if span["name"] == "sync.pull"
+            ]
+            self.assertEqual(len(push_spans), 1)
+            self.assertEqual(len(pull_spans), 1)
+            self.assertEqual(push_spans[0]["attributes"]["sync.direction"], "push")
+            self.assertEqual(pull_spans[0]["attributes"]["sync.direction"], "pull")
+            self.assertIsNone(push_spans[0]["parent_span_id"])
+            self.assertIsNone(pull_spans[0]["parent_span_id"])
+            self.assertRegex(push_spans[0]["trace_id"], r"^[0-9a-f]{32}$")
+            self.assertRegex(pull_spans[0]["trace_id"], r"^[0-9a-f]{32}$")
+            self.assertNotIn("relay-token", json.dumps(push_spans + pull_spans))
+        finally:
+            if server is not None:
+                server.stop()
+            conn_a.close()
+            conn_b.close()
+
+    def test_family_spans_disabled_and_invalid_settings_never_break_callers(self):
+        self._rss_connector()
+        connectors.connect(self.conn, "mock.gcal")
+        set_setting(self.conn, "model.provider", "echo")
+        self.conn.commit()
+        gateway = models.ModelGateway(self.conn, {"echo": EchoUsageProvider()})
+        set_setting(self.conn, "otel.enabled", "false")
+        self.conn.commit()
+        before = obs.snapshot(self.conn)
+        spans_before = len(self._spans())
+        with mock.patch.object(sync, "build_bundle", return_value={}), mock.patch.object(
+            sync, "_relay_request", side_effect=ProviderError("relay unavailable")
+        ):
+            gateway.chat([{"role": "user", "content": "hello"}], use_cache=False)
+            connectors.sync(self.conn, "mock.gcal")
+            connectors.call_action(self.conn, None, "local.rss", "list_entries", {})
+            webhook.ingest(
+                self.conn,
+                "generic",
+                {"value": [{"title": "hello"}]},
+                dedupe_key="evt-disabled",
+            )
+            with self.assertRaises(ProviderError):
+                sync.push(
+                    self.conn,
+                    self.home,
+                    "pw",
+                    "http://relay.invalid",
+                    "relay-token",
+                    remote_device="device-a",
+                    full=True,
+                )
+            with self.assertRaises(ProviderError):
+                sync.pull(
+                    self.conn,
+                    self.home,
+                    "pw",
+                    "http://relay.invalid",
+                    "relay-token",
+                    remote_device="device-a",
+                )
+        after = obs.snapshot(self.conn)
+        self.assertEqual(len(self._spans()), spans_before)
+        for key in (
+            "otel.spans_recorded",
+            "otel.spans_sampled_out",
+            "otel.spans_dropped",
+        ):
+            self.assertEqual(after.get(key, 0), before.get(key, 0), key)
+
+        set_setting(self.conn, "otel.enabled", "true")
+        self.conn.commit()
+        recorded = after.get("otel.spans_recorded", 0)
+        sampled = after.get("otel.spans_sampled_out", 0)
+        for index, ratio in enumerate(("abc", "1.5", "nan", "")):
+            set_setting(self.conn, "otel.sample_ratio", ratio)
+            self.conn.commit()
+            dropped_before = obs.snapshot(self.conn).get("otel.spans_dropped", 0)
+            response = gateway.chat(
+                [{"role": "user", "content": "hello"}], use_cache=False
+            )
+            self.assertEqual(response.provider, "echo")
+            connectors.sync(self.conn, "mock.gcal")
+            connectors.call_action(self.conn, None, "local.rss", "list_entries", {})
+            webhook.ingest(
+                self.conn,
+                "generic",
+                {"value": [{"title": "hello"}]},
+                dedupe_key="evt-invalid-{}".format(index),
+            )
+            with mock.patch.object(sync, "build_bundle", return_value={}), mock.patch.object(
+                sync, "_relay_request", side_effect=ProviderError("relay unavailable")
+            ):
+                with self.assertRaises(ProviderError):
+                    sync.push(
+                        self.conn,
+                        self.home,
+                        "pw",
+                        "http://relay.invalid",
+                        "relay-token",
+                        remote_device="device-a",
+                        full=True,
+                    )
+                with self.assertRaises(ProviderError):
+                    sync.pull(
+                        self.conn,
+                        self.home,
+                        "pw",
+                        "http://relay.invalid",
+                        "relay-token",
+                        remote_device="device-a",
+                    )
+            dropped_after = obs.snapshot(self.conn).get("otel.spans_dropped", 0)
+            self.assertEqual(dropped_after, dropped_before + 6, ratio)
+            snapshot = obs.snapshot(self.conn)
+            self.assertEqual(snapshot.get("otel.spans_recorded", 0), recorded, ratio)
+            self.assertEqual(snapshot.get("otel.spans_sampled_out", 0), sampled, ratio)
+
+    def test_family_span_names_and_allowlist_additions(self):
+        # Current main's slice-1 set is run/step/tool/policy.evaluate/approval.wait;
+        # the card's older eight-name list predates the current otel.py.
+        for name in (
+            "run",
+            "step",
+            "tool",
+            "policy.evaluate",
+            "approval.wait",
+            "model.chat",
+            "connector.sync",
+            "connector.action",
+            "webhook.ingest",
+            "sync.push",
+            "sync.pull",
+        ):
+            self.assertIn(name, otel.SPAN_NAMES)
+        for key in (
+            "model.provider",
+            "connector.id",
+            "connector.action",
+            "webhook.source",
+            "sync.direction",
+        ):
+            self.assertIn(key, otel.ATTRIBUTE_ALLOWLIST)
+        before = obs.snapshot(self.conn).get("otel.spans_dropped", 0)
+        with otel.family_span(self.conn, "not.a.span") as span:
+            self.assertIsNone(span)
+        after = obs.snapshot(self.conn).get("otel.spans_dropped", 0)
+        self.assertEqual(after, before + 1)
+        docs = (Path(__file__).resolve().parent.parent / "docs" / "TRACING.md").read_text(
+            encoding="utf-8"
+        )
+        for term in (
+            "model.chat",
+            "connector.sync",
+            "connector.action",
+            "webhook.ingest",
+            "sync.push",
+            "sync.pull",
+            "standalone root",
+            "model.provider",
+            "connector.id",
+            "connector.action",
+            "webhook.source",
+            "sync.direction",
+            "redacted",
+        ):
+            self.assertIn(term, docs)

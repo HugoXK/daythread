@@ -50,9 +50,28 @@ ATTRIBUTE_ALLOWLIST = frozenset(
         "tokens.in",
         "tokens.out",
         "cost.usd",
+        "model.provider",
+        "connector.id",
+        "connector.action",
+        "webhook.source",
+        "sync.direction",
     }
 )
-SPAN_NAMES = frozenset({"run", "step", "tool", "policy.evaluate", "approval.wait"})
+SPAN_NAMES = frozenset(
+    {
+        "run",
+        "step",
+        "tool",
+        "policy.evaluate",
+        "approval.wait",
+        "model.chat",
+        "connector.sync",
+        "connector.action",
+        "webhook.ingest",
+        "sync.push",
+        "sync.pull",
+    }
+)
 DEFAULT_SERVICE_NAME = "daythread"
 DEFAULT_SAMPLE_RATIO = 1.0
 DEFAULT_MAX_ATTRIBUTES = 32
@@ -1140,6 +1159,35 @@ def span(
         sample_ratio=sample_ratio,
     )
     return _SpanScope(created)
+
+
+def family_span(
+    conn: sqlite3.Connection,
+    name: str,
+    attributes: Optional[Dict[str, Any]] = None,
+) -> Any:
+    """Open a family span, nesting when a span is current or starting a root.
+
+    A family span with no active parent gets a fresh trace id and no parent, so
+    the sampling rule records it as a root.  Telemetry creation failures are
+    contained here: they count one dropped span and yield a null scope, never a
+    failure of the wrapped call.
+    """
+    try:
+        if not _enabled(conn):
+            return _NULL_SCOPE
+        if current_span() is not None:
+            return span(conn, name, attributes=attributes)
+        return span(
+            conn,
+            name,
+            trace_id=os.urandom(16).hex(),
+            parent_span_id=None,
+            attributes=attributes,
+        )
+    except Exception:  # noqa: BLE001 - telemetry must not break the wrapped call
+        _bump(conn, SPANS_DROPPED, 1.0)
+        return _NULL_SCOPE
 
 
 def _new_run_meta(conn: sqlite3.Connection, trace_id: Any) -> Optional[Dict[str, Any]]:
