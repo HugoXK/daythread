@@ -761,7 +761,7 @@ class ContextManifestTest(unittest.TestCase):
             m.version for m in migrations.MIGRATIONS if m.name == "context manifests"
         ]
         self.assertEqual(registered, [61])
-        self.assertEqual(migrations.LATEST_VERSION, 62)
+        self.assertEqual(migrations.LATEST_VERSION, 63)
         conn.close()
 
 

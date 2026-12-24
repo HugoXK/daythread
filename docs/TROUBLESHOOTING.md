@@ -244,6 +244,30 @@ The CLI `create --kind incremental` form of `dt backup` stays with S6; the libra
 path creates chains. `dt restore <file>`, `--verify` and `--drill` accept a chain head
 unchanged and restore, verify or drill the whole chain from that one file.
 
+## Backup chunks are missing or corrupt
+
+```
+code: backup_error (internal, retryable=false)
+next: Check the backup path and free space, then run `dt backup --out <dir>` again.
+```
+
+A chunked backup (`daythread.backup.chunked.v1`) is a manifest
+`daythread-<stamp>-chunked.json` plus chunks under
+`<home>/backups/chunks/<hash[:2]>/<hash>`. Keep the manifest and chunk store
+together and run `dt restore <manifest> --verify` from the same home; checksums
+refuse the whole load before any row is restored:
+
+- `invalid chunked backup manifest: <reason>` — malformed manifest: bad field, non-contiguous index/table order, unknown table, non-hex hash, or row counts not matching `counts`.
+- `missing backup chunk: <hash>` — the chunk file is absent because the manifest moved or the store was deleted or trimmed.
+- `corrupt backup chunk: <hash>` — the chunk file is unreadable, its length or sha256 differs, or its bytes do not decode to `row_count` row objects.
+- `backup checksum mismatch` — the reassembled payload does not match the manifest's `payload_checksum`.
+
+`load_backup` without the home refuses a chunked manifest, so copy the whole
+store. `verify_backup_chunks(conn, home)` is this slice's library check (no CLI
+command): it reads complete runs' chunks and lists missing or corrupt hashes
+with their runs. `prune_backup_runs(conn, home, keep=...)` removes only chunks
+whose reference count is zero, so a shared chunk stays for the other run.
+
 ## When none of the above matches
 
 Run `dt doctor` first — it checks the data directory, the schema version, and

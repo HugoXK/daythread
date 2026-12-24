@@ -92,6 +92,14 @@ _INVENTORY_REGISTRY: Dict[
         "signed checkpoints of the audit hash chain", "until user deletes", "operational",
         "id start_seq end_seq root_hash prev_checkpoint_hash signature created_at", (), {},
     ),
+    "backup_chunks": (
+        "content-addressed backup chunk index rows", "until backup run pruned", "operational",
+        "run_id idx hash size", (), {},
+    ),
+    "backup_runs": (
+        "chunked backup run manifests and payload metadata", "until user deletes", "operational",
+        "id created_at schema_version payload_sha256 payload_bytes chunk_count chunk_bytes manifest_path status pruned_at", (), {"manifest_path": "personal"},
+    ),
     "blob_chunks": (
         "encrypted blob chunk manifests and hashes", "until blob deleted", "operational",
         "blob_id idx hash size uploaded_at", (), {},
