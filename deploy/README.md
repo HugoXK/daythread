@@ -1,11 +1,33 @@
 # Deployment
 
-The API and relay both bind loopback by default. For remote access, terminate
-TLS at a reverse proxy (see `nginx/daythread.conf`) and set:
+The API and relay both bind loopback by default. The operator UI trusts local
+access. Anyone who can load it can read workspace data and submit forms.
+Host allowlisting and CSRF checks do not authenticate visitors.
+
+For remote UI access, use TLS and authentication. The sample
+`nginx/daythread.conf` redirects the root to `/ui`, requires HTTP Basic
+authentication for the UI and its assets, and keeps the API, webhooks and
+relay private. Use a private tunnel for API clients. Keep token embedding
+off. Replace the example hostname and certificate paths, then create a
+password file readable by the Nginx worker (Debian example, first setup only):
+
+```bash
+sudo htpasswd -cB /etc/nginx/daythread.htpasswd operator
+sudo chown root:www-data /etc/nginx/daythread.htpasswd
+sudo chmod 640 /etc/nginx/daythread.htpasswd
+```
+
+Set the allowed hosts in the same Daythread home as the running server:
 
 ```bash
 dt config set api.allowed_hosts "daythread.example.com,127.0.0.1,localhost"
 ```
+
+After installing the site configuration, run `sudo nginx -t` before reloading
+Nginx. Verify that an anonymous GET to `/ui` returns 401 and `/v1/health`
+returns 404 through the proxy. Check that no alternate public route reaches
+port 8765. If external actions were frozen after failed authentication,
+review proxy logs and client credentials before using `dt unfreeze` locally.
 
 ## Docker Compose
 
