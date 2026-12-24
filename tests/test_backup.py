@@ -1059,6 +1059,10 @@ class ChunkedBackupTest(unittest.TestCase):
             with self.assertRaisesRegex(BackupError, "invalid chunked backup manifest"):
                 backup.load_backup(self._manifest(manifest, "{}.json".format(name)),
                                    home=self.home)
+        malformed_signed = json.loads(json.dumps(signed))
+        malformed_signed["chunks"][0].pop("hash")
+        with self.assertRaisesRegex(BackupError, "invalid chunked backup manifest"):
+            backup.load_backup(self._manifest(malformed_signed, "signed-malformed.json"), home=self.home)
         loaded = backup.load_backup(path, home=self.home)
         newer = json.loads(json.dumps(unsigned))
         newer["schema_version"] = migrations.LATEST_VERSION + 1

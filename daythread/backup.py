@@ -489,6 +489,8 @@ def _validate_chunked_manifest(manifest: Dict[str, Any]) -> None:
         value = counts[table]
         if isinstance(value, bool) or not isinstance(value, int) or value < 0:
             fail("counts")
+    if "signature" in manifest and not isinstance(manifest["signature"], str):
+        fail("signature")
     chunks = manifest.get("chunks")
     if not isinstance(chunks, list):
         fail("chunks")
@@ -536,6 +538,7 @@ def _load_chunked(
 ) -> Dict[str, Any]:
     if home is None:
         raise BackupError("chunked backup requires the daythread home")
+    _validate_chunked_manifest(manifest)
     signature = manifest.get("signature")
     if signature and verify_signature:
         if not crypto.HAVE_CRYPTO:
@@ -546,7 +549,6 @@ def _load_chunked(
             raise BackupError("backup signature mismatch")
     if "signature_alg" in manifest and manifest["signature_alg"] != "hmac-sha256":
         raise _invalid_manifest("signature_alg")
-    _validate_chunked_manifest(manifest)
     if manifest["schema_version"] > migrations.LATEST_VERSION:
         raise BackupError("backup was created by a newer schema")
     tables: Dict[str, List[Dict[str, Any]]] = {table: [] for table in TABLES}
