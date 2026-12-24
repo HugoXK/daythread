@@ -2365,8 +2365,11 @@ stub, fixed clock and in-memory database. It opens no socket, creates no home
 and needs no connected row (`--json` also works before `connector`). For
 `local.ics`, `local.maildir`, `local.files`, `local.rss`, `local.weather` and
 `local.git` the transport-only cases are replaced by `sync_local`, which runs
-one pass against a temporary fixture and never calls the stub. Exit `0` only
-when every case passes; otherwise exit `1`
+one pass against a temporary fixture and never calls the stub; for `mock.gcal`
+and `mock.gmail` they are replaced by `sync_offline` (one deterministic pass,
+no stub call, cursor unchanged) and a healthy `health`. An id with no adapter or
+no conformance fixture fails closed with `adapter_load`. Exit `0` only when
+every case passes; otherwise exit `1`
 and each failed case is named with its reason. See `docs/CONNECTOR-SDK.md` for
 the cases and the adapter protocol.
 

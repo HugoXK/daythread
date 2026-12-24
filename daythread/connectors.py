@@ -1327,6 +1327,20 @@ def _action_mock_write_note(conn, home, token, args, opener=None):
     return {"path": str(path)}
 
 
+def _action_mock_list_events(conn, home, token, args, opener=None):
+    """Answer ``list_events`` from the mirror the last sync stored."""
+    return _local_action_via_adapter(
+        "mock.gcal", "list_events", conn, home, token, args, opener
+    )
+
+
+def _action_mock_list_messages(conn, home, token, args, opener=None):
+    """Answer ``list_messages`` from the mirror the last sync stored."""
+    return _local_action_via_adapter(
+        "mock.gmail", "list_messages", conn, home, token, args, opener
+    )
+
+
 def _action_google_calendar_create(conn, home, token, args, opener=None):
     title = str(args.get("title", "")).strip()
     start = str(args.get("start", "")).strip()
@@ -3060,7 +3074,10 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         ],
         sync=_sync_gcal,
         description="Deterministic local calendar provider for development.",
-        action_handlers={"write_note": _action_mock_write_note},
+        action_handlers={
+            "list_events": _action_mock_list_events,
+            "write_note": _action_mock_write_note,
+        },
     ),
     "mock.gmail": ConnectorSpec(
         id="mock.gmail",
@@ -3071,6 +3088,7 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         actions=[{"name": "list_messages", "risk": "read"}],
         sync=_sync_gmail,
         description="Deterministic local mail provider for development.",
+        action_handlers={"list_messages": _action_mock_list_messages},
     ),
     "local.rss": ConnectorSpec(
         id="local.rss",
