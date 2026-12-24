@@ -259,6 +259,58 @@ class InboxPageTest(WorkspaceTest):
 
 
 class MemoryPageTest(WorkspaceTest):
+    def test_edit_text_fact_and_refuse_stale_form(self):
+        fact = memory.add_fact(self.conn, "self", "self", "城市", "杭州", taint="untrusted")
+        path = "/ui/facts/" + fact["id"]
+        page = self.get(path)[2]
+        revision = re.search(r'name="revision" value="([0-9a-f]+)"', page).group(1)
+        fields = {"csrf": self.csrf(path), "action": "edit", "revision": revision,
+                  "predicate": "所在地", "value": "上海 </textarea><script>bad()</script>"}
+        self.assertEqual(self.post(path, {**fields, "csrf": "bad"})[0], 403)
+        self.assertEqual(self.post(path, {**fields, "value": " "})[0], 400)
+        status, headers, _ = self.post(path, fields)
+        self.assertEqual(status, 303)
+        self.assertEqual(headers["Location"], path)
+        self.assertEqual(self.post(path, {**fields, "value": "北京"})[0], 409)
+        updated = memory.get_fact(self.conn, fact["id"])
+        self.assertEqual(updated["object"], fields["value"])
+        self.assertEqual(updated["predicate"], fields["predicate"])
+        self.assertEqual(updated["metadata"]["taint"], "untrusted")
+        self.assertEqual(len(memory.history(self.conn, fact["id"])), 2)
+        self.assertNotIn("<script>bad()", self.get(path)[2])
+        self.assertIn("上海", self.get("/ui/facts?q=" + urllib.parse.quote("上海"))[2])
+
+    def test_inactive_restricted_and_structured_facts_cannot_be_edited(self):
+        csrf = self.csrf("/ui/facts")
+        for state in ("secret", "health", "archived", "deleted", "structured"):
+            fact = memory.add_fact(
+                self.conn, "self", "self", state,
+                {"key": "text"} if state == "structured" else "private",
+                sensitivity=state if state in ("secret", "health") else "normal",
+            )
+            if state == "archived":
+                memory.archive_fact(self.conn, fact["id"])
+            if state == "deleted":
+                memory.delete_fact(self.conn, fact["id"])
+            path = "/ui/facts/" + fact["id"]
+            self.assertNotIn('name="revision"', self.get(path)[2])
+            status = self.post(path, {"csrf": csrf, "action": "edit", "revision": "0" * 64,
+                                      "value": "new", "predicate": "location"})[0]
+            self.assertEqual(status, 409)
+            self.assertEqual(memory.get_fact(self.conn, fact["id"])["object"], fact["object"])
+
+    def test_edit_rolls_back_when_history_fails(self):
+        fact = memory.add_fact(self.conn, "self", "self", "city", "Lisbon")
+        path = "/ui/facts/" + fact["id"]
+        revision = re.search(r'name="revision" value="([^"]+)"', self.get(path)[2]).group(1)
+        before = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+        with mock.patch.object(memory, "_append_history", side_effect=ValueError("history")):
+            status = self.post(path, {"csrf": self.csrf(path), "action": "edit",
+                                     "revision": revision, "predicate": "city", "value": "Porto"})[0]
+        self.assertEqual(status, 409)
+        self.assertEqual(memory.get_fact(self.conn, fact["id"])["object"], "Lisbon")
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0], before)
+
     def test_save_fact_and_open_search_results(self):
         path = "/ui/facts"
         fields = {"csrf": self.csrf(path), "subject_type": "person",

@@ -35,8 +35,10 @@ from . import (
     controls,
     dlp,
     events,
+    evidence,
     export,
     human,
+    ledger,
     memory,
     migrations,
     models,
@@ -56,7 +58,7 @@ from . import (
     ui,
     webhook,
 )
-from .db import connect, get_setting, init_db, is_initialized, utc_now
+from .db import connect, get_setting, init_db, is_initialized, transaction, utc_now
 from .errors import DaythreadError, PolicyDeniedError, ValidationError, coerce_error, error_for_code
 
 MAX_BODY = 1_048_576
@@ -82,8 +84,7 @@ def _fact_etag(payload: Any) -> str:
     row without touching ``updated_at``; hashing the serialized fact makes every
     visible change produce a new tag and keeps the validator honest.
     """
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    return '"{}"'.format(hashlib.sha256(encoded).hexdigest())
+    return '"{}"'.format(memory.fact_revision(payload))
 
 
 def _entity_tags(value: str) -> list[str]:
@@ -832,15 +833,10 @@ def _make_handler(
             overwriting a value it never saw. That is the difference between a
             check followed by an unrelated UPDATE and a conditional write.
             """
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            with ledger.event_append_lock(), transaction(conn):
+                conn.execute("BEGIN IMMEDIATE")
                 self._require_if_match(conn, fact_id)
-                result = write()
-                conn.commit()
-                return result
-            except Exception:
-                conn.rollback()
-                raise
+                return write()
 
         def _route(
             self,
@@ -2516,6 +2512,28 @@ def _make_handler(
                 return
             action = (form.get("action") or [""])[-1]
             try:
+                if action == "edit":
+                    predicate = (form.get("predicate") or [""])[-1].strip()
+                    value = (form.get("value") or [""])[-1].strip()
+                    revision = (form.get("revision") or [""])[-1]
+                    if not 1 <= len(predicate) <= 120 or not 1 <= len(value) <= 2000:
+                        self._problem_page(error_for_code(
+                            "validation_error", "Enter a property and a value within the limits."
+                        ), request_id)
+                        return
+                    with ledger.event_append_lock(), transaction(conn):
+                        conn.execute("BEGIN IMMEDIATE")
+                        fact = memory.get_fact(conn, fact_id)
+                        if not ui.editable_text_fact(fact) or revision != memory.fact_revision(fact):
+                            raise ValueError("Fact changed or cannot be edited. Reload it before saving.")
+                        sources = evidence.for_fact(conn, fact_id)
+                        untrusted = any(row.get("taint") == "untrusted" for row in sources)
+                        memory.edit_fact(
+                            conn, fact_id, predicate=predicate, value=value,
+                            taint="untrusted" if untrusted else None,
+                        )
+                    self._redirect("/ui/facts/" + fact_id, request_id)
+                    return
                 if action == "pin":
                     memory.pin_fact(conn, fact_id, pinned=True)
                 elif action == "unpin":

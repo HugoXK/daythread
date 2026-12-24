@@ -99,7 +99,8 @@ written.
 | GET | `/ui/runs/{id}` | run detail, step hashes, and ledger verification (loopback) |
 | GET | `/ui/facts` | memory workbench grouped by subject, with `q` search (loopback) |
 | POST | `/ui/facts` | save a normal text fact (`csrf`, `subject_type`, `subject_id`, `predicate`, `value`) |
-| POST | `/ui/facts/{id}` | pin, archive, restore or set importance (`csrf`, `action`) |
+| GET | `/ui/facts/{id}` | inspect evidence and obtain the current edit revision |
+| POST | `/ui/facts/{id}` | pin, archive, restore, set importance or edit (`csrf`, `action`). Editing active normal text facts requires `revision`, `predicate` and `value`. Stale edits return 409. |
 | GET | `/ui/connections` | connector status, last sync and errors (loopback) |
 | POST | `/ui/connectors/{id}` | `connect` a mock provider, `authorize` an OAuth provider (303 to its consent URL), or `sync` a connected one (`csrf`, `action`) |
 | GET | `/ui/trust` | safe mode, freezes, flags, budget and backups (loopback) |

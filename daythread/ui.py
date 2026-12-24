@@ -3686,6 +3686,35 @@ def _safe_http_url(value: Any) -> str:
     return ""
 
 
+def editable_text_fact(fact: Dict[str, Any]) -> bool:
+    return (
+        fact.get("sensitivity") == "normal"
+        and isinstance(fact.get("object"), str)
+        and not any(fact.get(key) for key in ("deleted_at", "archived_at", "superseded_by"))
+    )
+
+
+def _fact_editor(fact: Dict[str, Any], csrf: str) -> str:
+    if not editable_text_fact(fact):
+        return ""
+    return (
+        '<details class="panel"><summary>Edit fact</summary>'
+        '<form class="filters" method="post" action="/ui/facts/{id}">{csrf}'
+        '<input type="hidden" name="action" value="edit">'
+        '<input type="hidden" name="revision" value="{revision}">'
+        '<label class="field">Property<input name="predicate" required '
+        'maxlength="120" value="{predicate}"></label>'
+        '<label class="field">Value<textarea name="value" rows="4" required '
+        'maxlength="2000">{value}</textarea></label>'
+        '<button type="submit">Save changes</button></form>'
+        '<p class="muted">Saving records a correction. Original evidence stays attached.</p>'
+        '</details>'
+    ).format(
+        id=esc(fact["id"]), csrf=_csrf_field(csrf), revision=memory.fact_revision(fact),
+        predicate=esc(fact["predicate"]), value=esc(fact["object"]),
+    )
+
+
 def fact_detail_page(
     conn,
     csrf: str,
@@ -3695,7 +3724,7 @@ def fact_detail_page(
 ) -> str:
     """Why one fact is believed: sources, taint, and the path behind it.
 
-    Read-only. ``secret`` and ``health`` facts fail closed here: the web shell
+    ``secret`` and ``health`` facts fail closed here: the web shell
     has no sensitivity-unlock flow, so their value and every evidence snippet
     are replaced before rendering. ``dt fact why`` on the local console remains
     the audited way to inspect a restricted fact.
@@ -3905,9 +3934,10 @@ def fact_detail_page(
             badges="".join(badges),
             actions=_fact_actions(fact, csrf),
         ),
+        _fact_editor(fact, csrf),
         evidence_section,
         extraction_section,
-        '<p class="muted">Read-only. This page uses the same '
+        '<p class="muted">This page uses the same '
         "<code>evidence.explain</code> path as <code>dt fact why</code>; "
         "restricted facts stay on the local console.</p>",
     ]
