@@ -697,6 +697,129 @@ class LocalGitAdapter(_LocalAdapter):
         )
 
 
+class _OfflineMockAdapter(ConnectorAdapter):
+    """A deterministic development provider on the same protocol.
+
+    A mock connector has no token, no egress, no webhook and no cursor of its
+    own: its pass is a pure function of the injected clock, so the adapter
+    never calls ``ctx.http`` and returns the cursor it was handed unchanged —
+    the host persists exactly the state it already had.  The manifest and the
+    item mapping stay the registry's, so an adapter cannot drift from what the
+    host publishes.
+    """
+
+    ACTIONS: tuple = ()
+
+    def manifest(self) -> Dict[str, Any]:
+        from . import connectors as host
+
+        # A copy, not the registry object: a mutated declaration in an adapter
+        # can never change what the host publishes.
+        return copy.deepcopy(host.manifest(self.connector_id))
+
+    def action_names(self) -> List[str]:
+        return list(self.ACTIONS)
+
+    def sync(
+        self, ctx: ConnectorContext, cursor: Dict[str, Any]
+    ) -> SyncResult:
+        state = dict(cursor or {})
+        listing = self._run_sync(ctx)
+        return SyncResult(
+            list(listing),
+            complete=True,
+            capped=False,
+            pages=1,
+            cursor=state,
+            next_cursor=None,
+        )
+
+    def action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        if name not in self.ACTIONS:
+            raise ValidationError(
+                "unknown action {} for {} (available: {})".format(
+                    name, self.connector_id, ", ".join(self.ACTIONS)
+                )
+            )
+        if not isinstance(args, dict):
+            raise ValidationError("arguments must be an object")
+        return self._run_action(ctx, name, args)
+
+    def health(self, ctx: ConnectorContext) -> Dict[str, Any]:
+        # A mock provider cannot fail: there is no transport to probe and no
+        # configured path to check, so the honest status is a healthy one.
+        return {
+            "ok": True,
+            "connector": self.connector_id,
+            "status": "healthy",
+            "checked_at": ctx.now().isoformat(),
+        }
+
+    def _run_sync(self, ctx: ConnectorContext) -> List[Dict[str, Any]]:
+        raise NotImplementedError  # pragma: no cover - subclass contract
+
+    def _run_action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        raise NotImplementedError  # pragma: no cover - subclass contract
+
+
+class MockGcalAdapter(_OfflineMockAdapter):
+    """The deterministic mock calendar on the protocol; no socket, no token."""
+
+    connector_id = "mock.gcal"
+    ACTIONS = ("list_events", "write_note")
+
+    def _run_sync(self, ctx: ConnectorContext) -> List[Dict[str, Any]]:
+        from . import connectors as host
+
+        return host._sync_gcal(ctx.now())
+
+    def _run_action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        if name == "list_events":
+            if ctx.conn is None:
+                raise ValidationError(
+                    "connector mock.gcal list_events requires a database connection"
+                )
+            items = host.list_items(ctx.conn, self.connector_id, kind="calendar")
+            return {"items": items, "count": len(items)}
+        if ctx.home is None:
+            raise ValidationError(
+                "connector mock.gcal write_note requires a home directory"
+            )
+        return host._action_mock_write_note(ctx.conn, ctx.home, None, args, None)
+
+
+class MockGmailAdapter(_OfflineMockAdapter):
+    """The deterministic mock mail provider on the protocol; no socket."""
+
+    connector_id = "mock.gmail"
+    ACTIONS = ("list_messages",)
+
+    def _run_sync(self, ctx: ConnectorContext) -> List[Dict[str, Any]]:
+        from . import connectors as host
+
+        return host._sync_gmail(ctx.now())
+
+    def _run_action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        if ctx.conn is None:
+            raise ValidationError(
+                "connector mock.gmail list_messages requires a database connection"
+            )
+        items = host.list_items(ctx.conn, self.connector_id, kind="message")
+        return {"items": items, "count": len(items)}
+
+
 _ADAPTERS: Dict[str, ConnectorAdapter] = {}
 
 
@@ -725,3 +848,5 @@ register_adapter(LocalFilesAdapter())
 register_adapter(LocalRssAdapter())
 register_adapter(LocalWeatherAdapter())
 register_adapter(LocalGitAdapter())
+register_adapter(MockGcalAdapter())
+register_adapter(MockGmailAdapter())

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Connector adapters (#83, slice D, first stack): `mock.gcal` and `mock.gmail`
+  are served through the `ConnectorAdapter` protocol like `github.notifications`
+  and the six local connectors — registry manifest, byte-identical items and an
+  unchanged cursor — and every action their manifests declare now has a host
+  handler, so `list_events` and `list_messages` answer from the stored mirror
+  instead of failing on a declaration with no handler. The offline conformance
+  harness gained a provider fixture registry (`register_fixture` /
+  `get_fixture`), so a network adapter is conformed against its own wire shape
+  instead of a GitHub-shaped one, an offline `sync_offline` case plus a healthy
+  `health` case for a provider with no transport, and a fail-closed
+  `adapter_load` for a network adapter with no registered fixture. Risk T2
+  (connector runtime and harness; no schema, migration or dependency change).
+
 - Docs: `docs/releases/MIGRATIONS.md` is a per-release schema migration ledger
   (operator checklist, Release ledger, Unreleased migrations table) and
   `docs/releases/DEPRECATIONS.md` indexes every open deprecation with its
