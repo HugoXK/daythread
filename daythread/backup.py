@@ -1197,7 +1197,7 @@ def prune_backup_runs(
         try:
             path.unlink()
         except FileNotFoundError:
-            pass
+            continue
         except OSError as exc:
             errors.append(str(exc))
             continue

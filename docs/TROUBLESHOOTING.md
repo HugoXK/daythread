@@ -252,27 +252,21 @@ next: Check the backup path and free space, then run `dt backup --out <dir>` aga
 ```
 
 A chunked backup (`daythread.backup.chunked.v1`) is a manifest
-`daythread-<stamp>-chunked.json` plus content-addressed chunk files under
-`<home>/backups/chunks/<hash[:2]>/<hash>`. Keep the manifest and its chunk store
-together and run `dt restore <manifest> --verify` from the same home. The
-manifest binds the reassembled payload by checksum and every chunk is verified
-by name and size, so a missing or damaged chunk refuses the whole load before
-any row is restored:
+`daythread-<stamp>-chunked.json` plus chunks under
+`<home>/backups/chunks/<hash[:2]>/<hash>`. Keep the manifest and chunk store
+together and run `dt restore <manifest> --verify` from the same home; checksums
+refuse the whole load before any row is restored:
 
-- `invalid chunked backup manifest: <reason>` — the manifest is malformed, has a non-contiguous chunk index or table order, an unknown table, a non-hex hash, or chunk row counts that do not match `counts`.
-- `missing backup chunk: <hash>` — the chunk file is absent because the manifest was moved or the chunk store was deleted or trimmed.
-- `corrupt backup chunk: <hash>` — the chunk file is unreadable, its length or sha256 differs from the manifest, or its bytes do not decode to the recorded `row_count` row objects.
-- `backup checksum mismatch` — the reassembled payload does not match the manifest's `payload_checksum` (tampering or a modified manifest).
+- `invalid chunked backup manifest: <reason>` — malformed manifest: bad field, non-contiguous index/table order, unknown table, non-hex hash, or row counts not matching `counts`.
+- `missing backup chunk: <hash>` — the chunk file is absent because the manifest moved or the store was deleted or trimmed.
+- `corrupt backup chunk: <hash>` — the chunk file is unreadable, its length or sha256 differs, or its bytes do not decode to `row_count` row objects.
+- `backup checksum mismatch` — the reassembled payload does not match the manifest's `payload_checksum`.
 
 `load_backup` without the home refuses a chunked manifest, so copy the whole
-store; keeping only the manifest leaves every chunk missing.
-
-`verify_backup_chunks(conn, home)` is the library check in this slice (no new
-CLI command): it reads every complete run's chunks and lists missing or corrupt
-hashes with the runs that reference them. `prune_backup_runs(conn, home,
-keep=...)` removes only chunks whose reference count is zero across the
-remaining `backup_chunks` rows, so a chunk shared by another run stays on disk
-for that run's restore or drill.
+store. `verify_backup_chunks(conn, home)` is this slice's library check (no CLI
+command): it reads complete runs' chunks and lists missing or corrupt hashes
+with their runs. `prune_backup_runs(conn, home, keep=...)` removes only chunks
+whose reference count is zero, so a shared chunk stays for the other run.
 
 ## When none of the above matches
 

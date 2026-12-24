@@ -1154,6 +1154,24 @@ class ChunkedBackupTest(unittest.TestCase):
         self.assertEqual(backup.verify_backup_chunks(self.conn, self.home),
                          {"ok": True, "runs": 0, "checked": 0, "missing": [], "corrupt": []})
 
+    def test_prune_skips_missing_chunks_without_counting_them(self):
+        first = backup.create_chunked_backup(self.conn, self.home)
+        self._add_task_and_fact()
+        second = backup.create_chunked_backup(self.conn, self.home)
+        self.conn.execute("UPDATE backup_runs SET created_at=CASE id WHEN ? THEN '2020-01-01' ELSE '2020-01-02' END", (first["run_id"],))
+        self.conn.commit()
+        m1, m2 = self._manifest(first), self._manifest(second)
+        sizes = {c["hash"]: c["size"] for c in m1["chunks"]}
+        only_first = set(sizes) - {c["hash"] for c in m2["chunks"]}
+        missing = sorted(only_first)[0]
+        backup._chunk_path(self.home, missing).unlink()
+        result = backup.prune_backup_runs(self.conn, self.home, keep=1)
+        self.assertEqual(result["runs_pruned"], [first["run_id"]])
+        self.assertNotIn(missing, result["chunks_removed"])
+        self.assertEqual(set(result["chunks_removed"]), only_first - {missing})
+        self.assertEqual(result["bytes_freed"], sum(sizes[h] for h in only_first - {missing}))
+        self.assertEqual(result["errors"], [])
+
     def test_migration_v63_adds_backup_tables_not_in_tables(self):
         self.assertEqual(migrations.LATEST_VERSION, 63)
         self.assertEqual(migrations.current_version(self.conn), 63)
