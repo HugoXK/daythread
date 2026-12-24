@@ -5,6 +5,7 @@ pages only point at the owning module, so these assertions pin both the
 rendered affordance and the effect of submitting it.
 """
 
+import json
 import re
 import tempfile
 import unittest
@@ -222,6 +223,45 @@ class InboxPageTest(WorkspaceTest):
 
 
 class MemoryPageTest(WorkspaceTest):
+    def test_save_fact_and_open_search_results(self):
+        path = "/ui/facts"
+        fields = {"csrf": self.csrf(path), "subject_type": "person",
+                  "subject_id": "小王", "predicate": "city", "value": "上海 <office>"}
+        status, headers, _ = self.post(path, fields)
+        self.assertEqual(status, 303)
+        fact = memory.list_facts(self.conn)[0]
+        self.assertEqual(fact["object"], fields["value"])
+        self.assertEqual(headers["Location"], path + "/" + fact["id"])
+        self.assertIn("上海 &lt;office&gt;", self.get(headers["Location"])[2])
+        task = tasks.create_task(self.conn, "买票")
+        runtime.propose(self.conn, self.home, "message.send",
+                        {"to": "maya@example.com", "subject": "Deck", "body": "hi"})
+        self.conn.commit()
+        run = runtime.list_runs(self.conn)[0]
+        body = self.get("/ui")[2]
+        data = json.loads(re.search(r'id="dt-data"[^>]*>(.*?)</script>', body).group(1))
+        links = {item["href"] for item in data["palette"]}
+        for href in (headers["Location"], "/ui/runs/" + run["id"],
+                     "/ui/tasks#task-" + task["id"], "/ui/connections#connector-local.git"):
+            self.assertIn(href, links)
+            route, _, anchor = href.partition("#")
+            status, _, page = self.get(route)
+            self.assertEqual(status, 200)
+            if anchor:
+                self.assertIn('id="' + anchor + '"', page)
+
+    def test_invalid_fact_does_not_write(self):
+        path = "/ui/facts"
+        fields = {"csrf": self.csrf(path), "subject_type": "self", "subject_id": "self",
+                  "predicate": "city", "value": "上海"}
+        for key, value, status in (("csrf", "bad", 403), ("value", " ", 400),
+                                   ("predicate", "x" * 121, 400), ("subject_type", "?", 400)):
+            self.assertEqual(self.post(path, {**fields, key: value})[0], status)
+        set_setting(self.conn, "api.ui_enabled", "0")
+        self.conn.commit()
+        self.assertEqual(self.post(path, fields)[0], 404)
+        self.assertEqual(memory.list_facts(self.conn), [])
+
     def test_groups_search_and_actions(self):
         first = memory.add_fact(self.conn, "person", "maya", "role", "founder")
         second = memory.add_fact(

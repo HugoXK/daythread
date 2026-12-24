@@ -679,14 +679,21 @@ def palette_items(
     runs: Iterable[Dict[str, Any]] = (),
     facts: Iterable[Dict[str, Any]] = (),
     connectors: Iterable[Dict[str, Any]] = (),
+    tasks: Iterable[Dict[str, Any]] = (),
 ) -> List[Dict[str, str]]:
     items: List[Dict[str, str]] = []
+    for task in tasks:
+        items.append({
+            "kind": "task",
+            "label": task["title"],
+            "href": "/ui/tasks#task-{}".format(task["id"]),
+        })
     for run in runs:
         items.append(
             {
                 "kind": "run",
                 "label": "{} · {}".format(run.get("tool", "run"), run.get("state", "")),
-                "href": "/ui/approvals",
+                "href": "/ui/runs/{}".format(run["id"]),
             }
         )
     for fact in facts:
@@ -698,7 +705,7 @@ def palette_items(
                     fact.get("predicate", ""),
                     _compact(fact.get("object", "")),
                 ),
-                "href": "/ui#brief",
+                "href": "/ui/facts/{}".format(fact["id"]),
             }
         )
     for connector in connectors:
@@ -709,7 +716,7 @@ def palette_items(
                     connector.get("name") or connector.get("id") or "connector",
                     connector.get("status", ""),
                 ),
-                "href": "/ui#connectors",
+                "href": "/ui/connections#connector-{}".format(connector["id"]),
             }
         )
     return items
@@ -898,6 +905,7 @@ def today_view(conn) -> Dict[str, Any]:
             runs=runtime.list_runs(conn, limit=20),
             facts=memory.recent_facts(conn, limit=20),
             connectors=connector_items,
+            tasks=tasks_module.list_tasks(conn, limit=500),
         ),
     }
 
@@ -1005,8 +1013,8 @@ header.top nav .nav-label:first-child{padding-top:0}
 .run-risk{justify-self:end;font-size:10px;text-transform:uppercase;letter-spacing:.06em}
 .run-go{color:var(--faint);text-align:right;transition:transform .15s,color .15s}
 .run-row:hover .run-go{color:var(--accent);transform:translateX(2px)}
-form.filters{display:flex;align-items:center;gap:10px;margin:16px 0 20px}
-form.filters label{font-size:12px;color:var(--muted)}
+form.filters{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:16px 0 20px}
+form.filters label{max-width:100%;font-size:12px;color:var(--muted)}
 summary{cursor:pointer;padding:6px 0;color:var(--muted);font-size:12px}
 summary:hover{color:var(--text)}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#cfd4dd}
@@ -1216,6 +1224,7 @@ button.primary:hover{background:linear-gradient(180deg,#bcc4ff,#9aa3ff);border-c
 .task-row.is-done .task-check{background:var(--ok);border-color:var(--ok)}
 .task-row.is-done .task-check::after{border-color:var(--on-accent)}
 .task-body{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
+.task-row:target,.connector-card:target{outline:2px solid var(--accent);scroll-margin-top:6rem}
 .task-title{font-size:13.5px;line-height:1.45;overflow-wrap:anywhere}
 .task-row.is-done .task-title{text-decoration:line-through;color:var(--faint)}
 .task-meta{font-size:10.5px;color:var(--faint);overflow-wrap:anywhere}
@@ -2085,7 +2094,7 @@ def _shell(
         '<span class="brand-mark">{logo}</span><span>Daythread</span></a><nav>{nav}</nav>'
         '{theme_switch}{install}'
         '<div class="rail-foot"><span class="pulse" aria-hidden="true"></span>'
-        "Local · loopback only</div></header>\n"
+        "Daythread · Workspace</div></header>\n"
         '<main id="main">\n{body}\n</main>\n'
         '<script type="application/json" id="dt-data" nonce="{nonce}">{payload}</script>\n'
         '<script nonce="{nonce}">{script}</script>\n</body>\n</html>\n'
@@ -2259,9 +2268,12 @@ def _controls_banner(conn) -> str:
             str(freeze["scope"]).capitalize(), controls.auto_freeze_label(trigger)
         )
         if last.get("freeze_id") == freeze.get("id") and last.get("observed"):
-            line += " ({} openings in {} s)".format(
-                last["observed"], last["window_seconds"]
+            unit = "failures" if trigger == "auth_failure" else "openings"
+            line += " ({} {} in {} s)".format(
+                last["observed"], unit, last["window_seconds"]
             )
+        if trigger == "auth_failure":
+            line += ". Check API credentials and proxy access logs before unfreezing"
         lines.append(line + ".")
     if not lines:
         return ""
@@ -2486,9 +2498,10 @@ def today_page(
         seen_facts.add(key)
         memory_rows.append(
             '<li class="memory-row">'
-            '<span class="memory-subject">{subject}</span>'
+            '<a class="memory-subject" href="/ui/facts/{id}">{subject}</a>'
             '<span class="memory-fact"><span class="memory-predicate">'
             "{predicate}</span> &middot; {value}</span></li>".format(
+                id=esc(fact["id"]),
                 subject=esc(fact.get("subject_id") or "memory"),
                 predicate=esc(fact.get("predicate") or "fact"),
                 value=esc(_compact(fact.get("object"), 72)),
@@ -2589,8 +2602,8 @@ def today_page(
         '<a class="panel-link" href="/ui/facts">All facts</a></div>'
         '<ul class="memory-list">{}</ul></section>'.format(
             "".join(memory_rows)
-            or '<li class="empty">Nothing learned yet. <code>dt fact add</code> '
-            "teaches one fact the agent can cite.</li>"
+            or '<li class="empty">Nothing learned yet. '
+            '<a href="/ui/facts#new-fact">Add a fact</a></li>'
         ),
         '</div><div class="col col-side">',
         '<section class="panel" aria-labelledby="queue">'
@@ -2656,7 +2669,7 @@ def today_page(
         _embed_banner(None) if embed_token is None else "",
         '<dialog id="palette" aria-label="Command palette">'
         '<button id="close-search" type="button" aria-label="Close search">×</button>'
-        '<input id="palette-q" type="search" placeholder="Search runs, facts, connectors" '
+        '<input id="palette-q" type="search" placeholder="Search open tasks, recent runs and facts, connectors" '
         'aria-label="Search" role="combobox" aria-expanded="true" aria-controls="palette-results" '
         'autocomplete="off"><ul id="palette-results" role="listbox"></ul></dialog>',
     ]
@@ -3131,7 +3144,7 @@ def _task_row(
             ),
         )
     return (
-        '<li class="task-row{finished}" data-task="{id}">'
+        '<li class="task-row{finished}" id="task-{id}" data-task="{id}">'
         '<form class="task-toggle" method="post" action="/ui/tasks/{id}">'
         "{csrf}{next_field}"
         '<input type="hidden" name="action" value="{action}">'
@@ -3593,8 +3606,25 @@ def facts_page(
             esc(query)
         )
         if query
-        else "No facts yet. Add one with <code>dt fact add</code>; it will "
-        "appear here with its source and confidence."
+        else "No facts yet. Save a fact above to get started."
+    )
+    create = (
+        '<section class="panel" aria-labelledby="new-fact">'
+        '<div class="panel-head"><h2 id="new-fact">Add a fact</h2></div>'
+        '<form class="filters" method="post" action="/ui/facts">{csrf}'
+        '<label>Type <select name="subject_type">{options}</select></label>'
+        '<label>Subject <input name="subject_id" value="self" required maxlength="120"></label>'
+        '<label>Property <input name="predicate" placeholder="timezone" required maxlength="120"></label>'
+        '<label>Value <input name="value" placeholder="Asia/Shanghai" required maxlength="2000"></label>'
+        '<button type="submit">Save fact</button></form>'
+        '<p class="muted">Visible to anyone with workspace access. Keep secrets and health data out.</p>'
+        '</section>'
+    ).format(
+        csrf=_csrf_field(csrf),
+        options="".join(
+            '<option value="{0}">{0}</option>'.format(esc(kind))
+            for kind in memory.SUBJECT_TYPES
+        ),
     )
     body = [
         '<header class="page-head"><div><p class="eyebrow">Knowledge</p>'
@@ -3602,6 +3632,7 @@ def facts_page(
         '<p class="muted">{}</p></div></header>'.format(context),
         _controls_banner(conn),
         _embed_banner(embed_token),
+        create,
         search,
         '<p class="queue-summary">{}</p>'.format(
             "{} across {} subject{}".format(
@@ -4055,7 +4086,7 @@ def _connector_card(
     )
     recent_html = _connector_recent(list(recent or []))
     return (
-        '<li class="connector-card{extra}" data-connector="{id}">'
+        '<li class="connector-card{extra}" id="connector-{id}" data-connector="{id}">'
         '<div class="connector-head"><div class="connector-ident">{mark}'
         "<div><h3>{name}</h3>"
         '<p class="connector-sub">{provider} · {auth}</p></div></div>'
@@ -4910,7 +4941,7 @@ def system_page(
         '<section class="panel" data-system-health="{state}" '
         'aria-labelledby="system-health-h">'
         '<div class="panel-head"><h2 id="system-health-h">Health</h2>'
-        '<span class="muted">loopback only</span></div>'
+        '<span class="muted">Server status</span></div>'
         '<p class="health-summary">{tone_badge}'
         '<span class="health-label">{label}</span></p>{reasons}'
         "<p class=\"muted\">Built from scheduler runs, webhook expiry, circuit "

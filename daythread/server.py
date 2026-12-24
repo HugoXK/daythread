@@ -603,6 +603,9 @@ def _make_handler(
                         return
                     self._html(200, fact_html, request_id, page_nonce)
                     return
+                if path == "/ui/facts" and method == "POST":
+                    self._handle_ui_fact_create(conn, request_id)
+                    return
                 if path.startswith("/ui/facts/") and method == "POST":
                     self._handle_ui_fact(path, conn, request_id)
                     return
@@ -2388,20 +2391,40 @@ def _make_handler(
                 request_id,
             )
 
+        def _handle_ui_fact_create(self, conn, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id)
+            if form is None:
+                return
+            fields = {}
+            for key, limit in (("subject_type", 32), ("subject_id", 120),
+                               ("predicate", 120), ("value", 2000)):
+                value = (form.get(key) or [""])[-1].strip()
+                if not value or len(value) > limit:
+                    self._problem_page(
+                        error_for_code("validation_error", "Invalid " + key), request_id
+                    )
+                    return
+                fields[key] = value
+            try:
+                fact = memory.add_fact(
+                    conn, fields["subject_type"], fields["subject_id"],
+                    fields["predicate"], fields["value"],
+                )
+            except ValueError as exc:
+                self._problem_page(error_for_code("validation_error", str(exc)), request_id)
+                return
+            self._redirect("/ui/facts/" + fact["id"], request_id)
+
         def _handle_ui_fact(self, path: str, conn, request_id: str) -> None:
             if not _ui_enabled(conn):
                 self._problem(error_for_code("not_found"), request_id)
                 return
             fact_id = path[len("/ui/facts/"):]
-            try:
-                form = self._read_form()
-            except ValueError as exc:
-                self._problem_page(
-                    error_for_code("validation_error", str(exc)), request_id
-                )
-                return
-            if not ui.csrf_ok(csrf_secret, token, (form.get("csrf") or [""])[-1]):
-                self._problem_page(error_for_code("csrf_failed"), request_id)
+            form = self._ui_form(request_id)
+            if form is None:
                 return
             action = (form.get("action") or [""])[-1]
             try:
