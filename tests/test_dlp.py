@@ -67,6 +67,12 @@ class DetectorTableTest(unittest.TestCase):
         self.assertTrue(dlp._luhn_valid("4111 1111 1111 1111"))
         self.assertFalse(dlp._luhn_valid("4111 1111 1111 1112"))
 
+    def test_luhn_card_ignores_digits_inside_hex_tokens(self):
+        # A 16-digit Luhn-valid run embedded in a 32-char hex token is not a card.
+        token = "a4111111111111111bcdef0123456789"
+        self.assertNotIn("card_number", kinds(token))
+        self.assertIn("card_number", kinds("card 4111 1111 1111 1111 ok"))
+
 
 FIXTURE = Path(__file__).parent / "fixtures" / "dlp_sample.txt"
 
