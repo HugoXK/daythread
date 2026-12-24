@@ -162,6 +162,7 @@ def _fact_subject(fact: Dict[str, Any]) -> str:
 # 1.7px stroke and currentColor, so one definition serves the rail, buttons and
 # inline links. No sprite request, no third-party asset, no nonce problem.
 _ICON_PATHS = {
+    "agent": '<path d="M4 4h16v12H9l-5 4zM8 9h8M8 12h5"/>',
     "today": (
         '<circle cx="12" cy="12" r="3.6"/><path d="M12 2.5v2M12 19.5v2'
         'M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2'
@@ -1206,6 +1207,10 @@ progress.budget::-moz-progress-bar{background:var(--accent);border-radius:999px}
 .task-create-panel,.task-group,.memory-group{margin-bottom:16px}
 .task-create{display:grid;grid-template-columns:minmax(0,1fr) 168px auto;gap:10px;align-items:end}
 .field{display:flex;flex-direction:column;gap:5px;min-width:0}
+.ask-form{display:grid;gap:14px;margin:18px 0}
+.ask-form button{justify-self:start}
+.ask-text{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}
+.field textarea{box-sizing:border-box;width:100%;resize:vertical;padding:12px;border:1px solid var(--border-strong);border-radius:10px;background:var(--input-bg);color:var(--text);font:inherit}
 .field>span{font-size:9.5px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
 .field input,.field select{width:100%}
 button.primary{background:linear-gradient(180deg,#aeb7ff,#8f99ff);border-color:#8f99ff;color:#0a0b10}
@@ -2001,6 +2006,7 @@ _NAV = (
         "Workspace",
         (
             ("Today", "/ui"),
+            ("Ask", "/ui/ask"),
             ("Inbox", "/ui/inbox"),
             ("Tasks", "/ui/tasks"),
             ("Runs", "/ui/runs"),
@@ -2034,6 +2040,7 @@ _NAV = (
 
 _NAV_ICONS = {
     "Today": "today",
+    "Ask": "agent",
     "Inbox": "inbox",
     "Tasks": "tasks",
     "Runs": "runs",
@@ -3675,6 +3682,71 @@ def facts_page(
         "",
         embed_token=embed_token,
     )
+
+
+def ask_page(
+    conn, csrf: str, page_nonce: str, preview: Dict[str, Any], ticket: str,
+    prompt: str = "", reply: Optional[Dict[str, Any]] = None, error: str = "",
+) -> str:
+    routes = preview["destinations"]
+    echo = all(item["provider"] == "local.echo" for item in routes)
+    parts = [
+        '<header class="page-head"><div><p class="eyebrow">Workspace</p><h1>Ask</h1>'
+        '<p class="muted">One question per request. Only your message goes to the model. '
+        'No tasks, memory or previous answers are attached.</p></div></header>',
+        _controls_banner(conn),
+    ]
+    if error:
+        parts.append('<p class="card" role="alert">{}</p>'.format(esc(error)))
+    if reply is not None:
+        parts.append(
+            '<section class="panel" aria-labelledby="answer"><h2 id="answer">{}</h2>'
+            '<p class="ask-text">{}</p><p class="muted">{} · {} · {} input tokens · '
+            '{} output tokens{}</p></section>'.format(
+                "Echo test result" if reply["provider"] == "local.echo" else "Answer",
+                esc(reply["text"]), esc(reply["provider"]), esc(reply["model"]),
+                int(reply["prompt_tokens"]), int(reply["completion_tokens"]),
+                " · degraded route" if reply["degraded"] else "",
+            )
+        )
+    parts.append('<section class="panel"><h2>Model routing</h2><ol>')
+    for item in routes:
+        parts.append('<li>{} · {} · {}{}</li>'.format(
+            esc(item["provider"]), esc(item["model"]),
+            "local" if item["local"] else "remote",
+            " · " + esc(item["host"]) if item["host"] else "",
+        ))
+    parts.append('</ol><p class="muted">{} tokens used today (UTC) · daily limit {} · {}</p>'.format(
+        int(preview["used"]), int(preview["budget"]) or "unlimited", esc(preview["egress"]),
+    ))
+    if echo:
+        parts.append(
+            '<p>This workspace uses an echo test. It repeats your text. '
+            'For generated answers, configure a running model on the server.</p>'
+            '<details><summary>Set up a local Ollama model</summary>'
+            '<p>Install a model in Ollama on the same host. Replace MODEL with its installed name.</p>'
+            '<pre>dt config set model.local.model MODEL\ndt config set model.provider local.ollama</pre>'
+            '<a href="/ui/ask">Reload configuration</a></details>'
+        )
+    consent = (
+        '<label><input type="checkbox" name="remote" value="yes" required> '
+        'I agree to send this message to remote providers listed above, including fallbacks. '
+        'Usage charges may apply.</label>' if preview["remote"] else ""
+    )
+    parts.append(
+        '<form class="ask-form" action="/ui/ask" method="post">{}'
+        '<input type="hidden" name="ticket" value="{}">'
+        '<label class="field">Message<textarea rows="5" name="prompt" required '
+        'maxlength="{}">{}</textarea></label>{}'
+        '<button class="primary" type="submit"{}>{}</button></form>'
+        '<p class="muted">Keep sensitive information out of prompts. Responses are plain text. '
+        '<a href="/ui/ask">Clear</a></p></section>'.format(
+            _csrf_field(csrf), esc(ticket), int(preview["limit"]), esc(prompt),
+            consent, " disabled" if preview["paused"] else "",
+            "Requests paused" if preview["paused"] else ("Test echo" if echo else "Send question"),
+        )
+    )
+    return _shell("Ask", page_nonce, "".join(parts), {}, "")
 
 
 def _safe_http_url(value: Any) -> str:

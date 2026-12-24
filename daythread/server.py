@@ -369,6 +369,9 @@ def _make_handler(
         sse_audit if sse_audit is not None else {"count": 0}
     )
     csrf_secret = secrets.token_hex(32)
+    # Only the preview revision and expiry are retained, never the prompt.
+    ask_tickets: Dict[str, Tuple[str, float]] = {}
+    ask_lock = threading.Lock()
     proxy_key = os.environ.get("DAYTHREAD_UI_PROXY_KEY", "")
     if proxy_key:
         if not re.fullmatch("[0-9a-f]{64}", proxy_key):
@@ -429,6 +432,9 @@ def _make_handler(
                 if path in ("/ui/manifest.webmanifest", "/ui/icon.svg", "/ui-sw.js",
                             "/ui/offline"):
                     self._handle_ui_pwa(path, method, conn, request_id)
+                    return
+                if path == "/ui/ask" and method in ("GET", "POST"):
+                    self._handle_ui_ask(conn, method, request_id)
                     return
                 if path == "/ui" and method == "GET":
                     if not _ui_enabled(conn):
@@ -2142,6 +2148,75 @@ def _make_handler(
             if request_id:
                 self.send_header("X-Request-Id", request_id)
             self.end_headers()
+
+        def _handle_ui_ask(self, conn, method: str, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id) if method == "POST" else {}
+            if form is None:
+                return
+            gateway = models.ModelGateway(conn, home=home)
+            try:
+                preview = gateway.chat_preview()
+            except (ValueError, DaythreadError, TypeError):
+                self._problem_page(error_for_code(
+                    "validation_error", "Check model routing and provider settings."
+                ), request_id)
+                return
+            state = controls.status(conn)
+            preview["paused"] = (
+                bool(state.get("error")) or "all" in state["frozen"]
+                or (preview["remote"] and "external" in state["frozen"])
+            )
+            prompt = (form.get("prompt") or [""])[-1].strip()
+            reply = None
+            status, error = 200, ""
+            if method == "POST":
+                with ask_lock:
+                    issued = ask_tickets.pop((form.get("ticket") or [""])[-1], None)
+                if not issued or issued[1] <= time.monotonic() or issued[0] != preview["revision"]:
+                    status, error = 409, "Form expired, already used or route changed. Review before resending."
+                elif not prompt or len(prompt) > preview["limit"]:
+                    status, error = 400, "Enter a message within the length limit."
+                elif preview["remote"] and form.get("remote") != ["yes"]:
+                    status, error = 400, "Confirm the remote destinations before sending."
+                elif preview["paused"]:
+                    status, error = 403, "Model requests are paused. Review the freeze in Trust."
+                else:
+                    try:
+                        limit = int(get_setting(conn, "api.rate_limit_per_minute", "120") or 120)
+                    except (TypeError, ValueError):
+                        limit = 120
+                    if not _rate_limit(conn, token, limit):
+                        status, error = 429, "Request limit reached. Try again in a minute."
+                    else:
+                        try:
+                            result = gateway.chat(
+                                [{"role": "user", "content": prompt}], use_cache=False,
+                                expected_revision=issued[0],
+                            )
+                            reply = result.to_dict()
+                            preview["used"] = gateway.usage_today()
+                        except DaythreadError as exc:
+                            # Provider exception strings can contain headers or echoed input.
+                            status = exc.status
+                            error = {
+                                "budget_exceeded": "Daily token budget reached. Retry after reset.",
+                                "validation_error": "Review the model route and message length before retrying.",
+                                "egress_denied": "Network policy blocked this provider.",
+                            }.get(exc.code, "No answer. Check the provider and model settings before retrying.")
+            ticket = secrets.token_hex(24)
+            with ask_lock:
+                if len(ask_tickets) >= 1024:
+                    del ask_tickets[next(iter(ask_tickets))]
+                ask_tickets[ticket] = (preview["revision"], time.monotonic() + 900)
+            page_nonce = ui.nonce()
+            page = ui.ask_page(
+                conn, ui.csrf_token(csrf_secret, token), page_nonce, preview, ticket,
+                prompt=prompt[:preview["limit"]], reply=reply, error=error,
+            )
+            self._html(status, page, request_id, page_nonce)
 
         def _handle_ui_proposal(self, path: str, conn, request_id: str) -> None:
             if not _ui_enabled(conn):

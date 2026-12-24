@@ -1766,6 +1766,36 @@ class ModelGateway:
                 chain.append(pair)
         return normalized_task, chain, decision
 
+    def chat_preview(self) -> Dict[str, Any]:
+        """Describe chat destinations without contacting providers or reading keys."""
+        config = self.config()
+        _, chain, _ = self._chat_chain("chat", "normal", config)
+        destinations = []
+        for name, model in chain:
+            local = self._provider_is_local_for_config(name, config)
+            host = ""
+            if name in ("local.ollama", "local.llamacpp"):
+                host = _local_endpoint_host(config)
+                model = config["local"]["model"] or "auto"
+            elif name == "openai.compatible":
+                host = urllib.parse.urlsplit(config["base_url"]).hostname or ""
+            destinations.append({"provider": name, "model": model, "host": host, "local": local})
+        return {
+            "destinations": destinations,
+            "remote": any(not item["local"] for item in destinations),
+            "revision": self._chat_revision(config, chain),
+            "used": self.usage_today(),
+            "budget": config["daily_token_budget"],
+            "limit": min(8000, config["max_input_chars"]),
+            "egress": config["egress"],
+        }
+
+    @staticmethod
+    def _chat_revision(config: Dict[str, Any], chain: list) -> str:
+        # Bind consent to the endpoints as well as the ranked provider list.
+        return sha256(canonical([chain, config["base_url"], config["local"],
+                                 config["egress"]]).encode()).hexdigest()
+
     def _record_route_selected(
         self,
         task: str,
@@ -1823,6 +1853,7 @@ class ModelGateway:
         sensitivity: str = "normal",
         response_format: Optional[Dict[str, Any]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
+        expected_revision: Optional[str] = None,
     ) -> ModelResponse:
         attributes: Dict[str, Any] = {}
         if run_id is not None:
@@ -1880,6 +1911,8 @@ class ModelGateway:
         )
         explain_started = time.monotonic()
         task, chain, decision = self._chat_chain(task, sensitivity, config)
+        if expected_revision is not None and self._chat_revision(config, chain) != expected_revision:
+            raise ValidationError("The chat route changed. Review destinations and try again.")
         obs.incr(
             self.conn,
             "model.route.explain_ms",

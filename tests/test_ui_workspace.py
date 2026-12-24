@@ -112,6 +112,100 @@ class OperatorAccessTest(WorkspaceTest):
         self.assertEqual(self.get("/v1/tasks", headers)[0], 401)
 
 
+class AskPageTest(WorkspaceTest):
+    def fields(self):
+        status, headers, page = self.get("/ui/ask")
+        self.assertEqual(status, 200)
+        self.assertEqual(headers["Cache-Control"], "no-store")
+        return {
+            name: re.search(r'name="{}" value="([^"]+)"'.format(name), page).group(1)
+            for name in ("csrf", "ticket")
+        }
+
+    def test_echo_is_labeled_escaped_and_not_replayed(self):
+        fields = {**self.fields(), "prompt": "测试</textarea><script>bad()</script>"}
+        status, _, page = self.post("/ui/ask", fields)
+        self.assertEqual(status, 200)
+        self.assertIn("Echo test result", page)
+        self.assertIn("echo: 测试&lt;/textarea&gt;", page)
+        self.assertNotIn("<script>bad()", page)
+        self.assertEqual(self.post("/ui/ask", fields)[0], 409)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM model_usage").fetchone()[0], 1)
+
+    def test_loopback_provider_gets_only_explicit_text(self):
+        from tests.test_models import _CapabilityServer
+
+        memory.add_fact(self.conn, "self", "self", "private", "not for the model")
+        with _CapabilityServer() as provider:
+            for key, value in (("model.provider", "local.ollama"),
+                               ("model.local.base_url", provider.url),
+                               ("model.local.model", "llama3.2:1b")):
+                set_setting(self.conn, key, value)
+            self.conn.commit()
+            fields = {**self.fields(), "prompt": "请总结这段话"}
+            self.assertEqual(provider.httpd.chat_bodies, [])
+            status, _, page = self.post("/ui/ask", fields)
+            self.assertEqual(status, 200)
+            self.assertIn("hi there", page)
+            self.assertIn("5 input tokens", page)
+            body, = provider.httpd.chat_bodies
+            self.assertEqual(body["messages"], [{"role": "user", "content": fields["prompt"]}])
+            self.assertNotIn("tools", body)
+
+    def test_route_change_and_remote_fallback_require_new_consent(self):
+        old = self.fields()
+        set_setting(self.conn, "model.fallback", "openai.compatible")
+        self.conn.commit()
+        with mock.patch("daythread.models.ModelGateway.chat") as chat:
+            self.assertEqual(self.post("/ui/ask", {**old, "prompt": "hello", "remote": "yes"})[0], 409)
+            self.assertEqual(self.post("/ui/ask", {**self.fields(), "prompt": "hello"})[0], 400)
+            chat.assert_not_called()
+
+    def test_external_freeze_allows_local_but_blocks_remote_fallback(self):
+        controls.freeze(self.conn, "external", "maintenance")
+        path = "/ui/ask"
+        self.assertEqual(self.post(path, {**self.fields(), "prompt": "local"})[0], 200)
+        set_setting(self.conn, "model.fallback", "openai.compatible")
+        self.conn.commit()
+        with mock.patch("daythread.models.ModelGateway.chat") as chat:
+            fields = {**self.fields(), "prompt": "hold", "remote": "yes"}
+            self.assertEqual(self.post(path, fields)[0], 403)
+            chat.assert_not_called()
+
+    def test_guards_and_retry(self):
+        path = "/ui/ask"
+        self.assertEqual(self.post(path, {})[0], 403)
+        self.assertEqual(self.post(path, {**self.fields(), "prompt": " "})[0], 400)
+        controls.freeze(self.conn, "all", "maintenance")
+        self.assertEqual(self.post(path, {**self.fields(), "prompt": "hold"})[0], 403)
+        set_setting(self.conn, "api.ui_enabled", "0")
+        self.conn.commit()
+        self.assertEqual(self.get(path)[0], 404)
+        self.assertEqual(self.post(path, {})[0], 404)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM model_usage").fetchone()[0], 0)
+
+    def test_token_and_request_budgets(self):
+        set_setting(self.conn, "model.daily_token_budget", "1")
+        set_setting(self.conn, "api.rate_limit_per_minute", "2")
+        self.conn.commit()
+        with mock.patch("daythread.server.time.time", return_value=1800000000):
+            for expected in ("Echo test result", "Daily token budget", "Request limit"):
+                fields = {**self.fields(), "prompt": "Hello world"}
+                status, _, page = self.post("/ui/ask", fields)
+                self.assertIn(expected, page)
+                self.assertEqual(status, 200 if expected == "Echo test result" else 429)
+
+    def test_provider_error_does_not_leak_response(self):
+        from daythread.errors import ProviderError
+
+        with mock.patch("daythread.models.ModelGateway.chat", side_effect=ProviderError("private-upstream-error")):
+            status, _, page = self.post("/ui/ask", {**self.fields(), "prompt": "retry me"})
+        self.assertEqual(status, 502)
+        self.assertNotIn("private-upstream-error", page)
+        self.assertIn("retry me", page)
+        self.assertIn('role="alert"', page)
+
+
 class TasksPageTest(WorkspaceTest):
     def test_task_from_today_returns_to_the_agenda(self):
         status, headers, _ = self.post(

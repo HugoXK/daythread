@@ -5,7 +5,7 @@ Scope: the server-rendered operator shell (`daythread/ui.py`). This is the sourc
 
 ## 1. Constraints
 
-- Server-rendered HTML; JavaScript is optional. Every mutation is a normal HTML form with a CSRF field and a 303 redirect.
+- Server-rendered HTML; JavaScript is optional. Every mutation uses a CSRF-protected HTML form. Stored changes redirect with 303. Ask returns the answer directly with a fresh single-use form.
 - Every inline `<style>` / `<script>` carries the per-response CSP nonce. No third-party CSS, fonts, images, or CDNs.
 - No `style="..."` attributes; the a11y suite greps for them.
 - Icons are inline SVG using `currentColor`; connector marks are local geometry, never remote images.
@@ -82,6 +82,33 @@ Density:
 4. Each right-column panel has a `panel-link` to its full page.
 
 Rules: one focus only. If the agent has nothing to suggest, show a calm empty state, not a fake suggestion.
+
+### Ask (`/ui/ask`)
+
+Open Ask to review the model chain, destination hosts and daily token usage.
+A fresh install uses `local.echo` for connectivity checks. For a local model,
+start Ollama with an installed model, set `model.local.model` to its name and
+`model.provider` to `local.ollama`, then reload Ask. The model must be
+reachable from the Daythread server, including when running in a container.
+
+Each request carries only the typed message. The provider chain can include
+remote fallbacks, which require explicit consent before submission. No tools
+are offered. Answer text is HTML-escaped and the response cache is disabled.
+The server keeps at most 1,024 outstanding form tickets for 15 minutes.
+A duplicate submission, expired form or changed destination requires a fresh
+review. A remote route is blocked during an external freeze. A local-only
+chain remains usable unless all operations are frozen.
+
+### Correcting memory and reviewing task plans
+
+Open an active normal text fact from Memory and select **Edit fact**. A saved
+correction preserves the original evidence and records history. If another
+tab changes the fact, reload and compare before saving again.
+
+In Tasks choose **Plan several tasks**, enter one title per line and review
+the proposed steps. Approve to run the plan or reject to leave tasks unchanged.
+**View outcome** opens the run and ledger. In Commitments, proposals stay
+inactive until confirmed.
 
 ### Queue page (Inbox / Approvals / Commitments / Conflicts)
 

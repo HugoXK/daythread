@@ -19,8 +19,10 @@ from daythread.server import ApiServer
 
 PAGES = (
     "/ui",
+    "/ui/ask",
     "/ui/inbox",
     "/ui/tasks",
+    "/ui/runs",
     "/ui/approvals",
     "/ui/proactivity",
     "/ui/commitments",
@@ -185,9 +187,10 @@ class A11yTest(unittest.TestCase):
         for href, inner in links:
             if "nav-icon" in inner:
                 self.assertIn("aria-hidden=\"true\"", inner, href)
+        self.assertCountEqual([href for href, inner in links if "nav-icon" in inner], PAGES)
         # Every rail entry draws its own icon; nothing is fetched from a CDN.
         self.assertEqual(
-            len(re.findall(r'class="icon nav-icon"', body)), 12,
+            len(re.findall(r'class="icon nav-icon"', body)), len(PAGES),
             "expected one inline icon per navigation entry",
         )
         self.assertNotIn("<img", body)
