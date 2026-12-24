@@ -19,6 +19,12 @@ from .syncops import SYNCABLE_TABLES
 
 SENSITIVE = ("token", "secret", "password", "api_key", "cookie")
 
+
+def _is_sensitive_setting(key: str) -> bool:
+    """Whether a settings key must not be written into evidence."""
+    lowered = key.lower()
+    return lowered == "otel.headers" or any(marker in lowered for marker in SENSITIVE)
+
 INVENTORY_CLASSIFICATIONS = ("public", "personal", "sensitive", "secret", "operational")
 
 DPIA_FORMAT = "daythread.compliance.dpia.v1"
@@ -468,7 +474,7 @@ _INVENTORY_REGISTRY: Dict[
 def evidence(conn: sqlite3.Connection, home: Path) -> Dict[str, Any]:
     settings = {}
     for row in conn.execute("SELECT key, value FROM settings ORDER BY key"):
-        if any(marker in row["key"].lower() for marker in SENSITIVE):
+        if _is_sensitive_setting(row["key"]):
             continue
         settings[row["key"]] = row["value"]
     return {
@@ -990,8 +996,7 @@ def _dpia_egress_points(conn: sqlite3.Connection) -> Dict[str, Any]:
     settings: Dict[str, str] = {}
     for row in conn.execute("SELECT key, value FROM settings ORDER BY key").fetchall():
         key = row["key"]
-        lowered = key.lower()
-        if any(marker in lowered for marker in SENSITIVE):
+        if _is_sensitive_setting(key):
             continue
         if key in _DPIA_EGRESS_SETTINGS:
             settings[key] = _dpia_setting_value(key, row["value"])

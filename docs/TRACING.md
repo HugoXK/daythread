@@ -87,8 +87,9 @@ form `secret:<vault-name>` is resolved from the encrypted vault at send time;
 a missing entry or a secret reference without a home is a `ValidationError`,
 and a missing crypto extra keeps `CryptoUnavailable`. Header names may appear
 in `status`; no header value, resolved secret or bearer token is printed in
-`config show`, `status`, results, errors, logs or audit rows. `config show
---reveal` is the explicit opt-in that prints stored settings in clear.
+`config show`, `status`, compliance evidence, results, errors, logs or audit
+rows. `config show --reveal` is the explicit opt-in that prints stored settings
+in clear.
 
 When tracing is disabled, span creation is a single boolean/null check: no ids
 are allocated, no context is pushed, no events or metrics are written and no

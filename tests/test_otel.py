@@ -1085,6 +1085,35 @@ class OtelHeadersTest(unittest.TestCase):
             set_setting(conn, "otel.headers", raw)
         conn.commit()
 
+    def test_header_values_are_not_printed_in_config_or_compliance(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        home = Path(tmp.name)
+        conn = connect(home / "daythread.db")
+        init_db(conn)
+        self.addCleanup(conn.close)
+        set_setting(
+            conn,
+            "otel.headers",
+            json.dumps({"X-Acme-Tenant": "LEAKME-otel-header"}),
+        )
+        conn.commit()
+
+        out, err = io.StringIO(), io.StringIO()
+        with redirect_stdout(out), redirect_stderr(err):
+            code = cli.main(["--home", str(home), "config", "show"])
+        self.assertEqual(code, 0)
+        self.assertIn("otel.headers", out.getvalue())
+        self.assertNotIn("LEAKME-otel-header", out.getvalue())
+
+        self.assertNotIn(
+            "otel.headers", compliance.evidence(conn, home)["settings"]
+        )
+        self.assertNotIn(
+            "LEAKME-otel-header",
+            json.dumps(compliance.evidence(conn, home)),
+        )
+
     def test_flush_sends_configured_headers_without_leaking_values(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
@@ -1339,11 +1368,6 @@ class OtelSelfTestTest(unittest.TestCase):
             "otel.spans_sampled_out",
         ):
             self.assertIn(key, document)
-        self.assertNotIn("acme", out)
-
-        code, out, err = self._cli("config", "show")
-        self.assertEqual(code, 0)
-        self.assertIn("otel.headers", out)
         self.assertNotIn("acme", out)
 
 
