@@ -69,7 +69,7 @@ _EMAIL_RE = re.compile(
     r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}\.?"
     r"(?![A-Za-z0-9-]|\.[A-Za-z0-9])"
 )
-_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
+_CARD_RE = re.compile(r"(?<![A-Za-z0-9])(?:\d[ -]?){12,18}\d(?![A-Za-z0-9])")
 
 
 _URL_TRAILING_PUNCTUATION = ".,;:!?\"'"
