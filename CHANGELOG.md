@@ -2,6 +2,10 @@
 
 ## Unreleased
 
++- Connector adapters (#83, slice D): `mock.gcal`/`mock.gmail` run through the
+  adapter protocol with unchanged items and cursors, all declared actions have
+  host handlers, and conformance gains provider fixtures and offline cases. T2.
+
 - Docs: `docs/releases/MIGRATIONS.md` is a per-release schema migration ledger
   (operator checklist, Release ledger, Unreleased migrations table) and
   `docs/releases/DEPRECATIONS.md` indexes every open deprecation with its

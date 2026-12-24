@@ -2365,8 +2365,11 @@ stub, fixed clock and in-memory database. It opens no socket, creates no home
 and needs no connected row (`--json` also works before `connector`). For
 `local.ics`, `local.maildir`, `local.files`, `local.rss`, `local.weather` and
 `local.git` the transport-only cases are replaced by `sync_local`, which runs
-one pass against a temporary fixture and never calls the stub. Exit `0` only
-when every case passes; otherwise exit `1`
+one pass against a temporary fixture and never calls the stub; for `mock.gcal`
+and `mock.gmail` they are replaced by `sync_offline` (one deterministic pass,
+no stub call, cursor unchanged) and a healthy `health`. An id with no adapter or
+no conformance fixture fails closed with `adapter_load`. Exit `0` only when
+every case passes; otherwise exit `1`
 and each failed case is named with its reason. See `docs/CONNECTOR-SDK.md` for
 the cases and the adapter protocol.
 
@@ -3294,6 +3297,7 @@ dt otel status [--json]
 dt otel enable
 dt otel disable
 dt otel trace <run_id> [--json]
+dt otel test [--json]
 ```
 
 Tracing is off by default. `status` prints the enabled flag, service name,
@@ -3309,9 +3313,15 @@ durations, status and allowlisted attributes only. A run with no spans exits 0
 and prints `no spans recorded`; an unknown run id exits non-zero. `--json`
 emits the same tree as a JSON document.
 
-No span leaves the machine: slice 1 has no exporter, endpoint, sampling or
-network egress. See [TRACING.md](TRACING.md) for the span model, redaction and
-disabled-mode guarantees.
+Export is opt-in and has no background export; a span leaves the machine only
+when `flush` or `dt otel test` is called. `dt otel test` posts one synthetic
+span to a loopback fake collector, ignores `otel.endpoint`, and prints its
+seven-key JSON result with `--json`: `ok`, `endpoint`, `status`, `bytes`,
+`spans`, `error` and `refused`. It exits 0 only when `ok` is true; failures
+exit 1 and, without `--json`, print `otel test failed: ...` on stderr.
+`dt otel status` reports configured header names, never values or tokens. See
+[TRACING.md](TRACING.md) for the span model, redaction, export and disabled-mode
+guarantees.
 
 ## Maintenance
 

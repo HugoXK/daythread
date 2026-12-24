@@ -115,6 +115,7 @@ DOCUMENTED_JSON_ARGV = [
     ["proactive"],
     ["signal", "add", "--source", "s", "--kind", "k"],
     ["otel", "status"],
+    ["otel", "test"],
     ["otel", "trace", "1"],
     ["update", "verify", "--manifest", "m.json", "--public-key", "m.pub"],
 ]

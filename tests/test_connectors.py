@@ -12,8 +12,8 @@ from email.utils import format_datetime
 from pathlib import Path
 from unittest import mock
 
+from daythread import connector_adapter, connectors, maintenance, obs, tools
 from daythread import connector_governor as governor
-from daythread import connectors, maintenance, obs, tools
 from daythread.cli import main as cli_main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import EgressDenied, ProviderError, ValidationError
@@ -159,19 +159,14 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(len(rows), 2)
 
     def test_sync_failure_is_recorded_and_cleared(self):
+        # mock.gcal dispatches through its adapter; inject at the adapter pass.
         connectors.connect(self.conn, "mock.gcal")
-        spec = connectors.REGISTRY["mock.gcal"]
-        original = spec.sync
-
-        def fail(*_args, **_kwargs):
-            raise ProviderError("provider is down")
-
-        spec.sync = fail
-        try:
+        adapter = connector_adapter.get_adapter("mock.gcal")
+        with mock.patch.object(
+            adapter, "_run_sync", side_effect=ProviderError("provider is down")
+        ):
             with self.assertRaises(ProviderError):
                 connectors.sync(self.conn, "mock.gcal")
-        finally:
-            spec.sync = original
         row = self.conn.execute(
             "SELECT error FROM connectors WHERE id = 'mock.gcal'"
         ).fetchone()
@@ -188,6 +183,23 @@ class ConnectorTest(unittest.TestCase):
             "SELECT error FROM connectors WHERE id = 'mock.gcal'"
         ).fetchone()
         self.assertIsNone(row["error"])
+
+    def test_legacy_spec_sync_seam_still_records_a_failure(self):
+        """A connector with no registered adapter still dispatches via spec.sync."""
+        connectors.connect(self.conn, "mock.gcal")
+        spec = connectors.REGISTRY["mock.gcal"]
+        original = spec.sync
+        def fail(*_args, **_kwargs):
+            raise ProviderError("legacy seam is down")
+        with mock.patch.dict(connector_adapter._ADAPTERS, {"mock.gcal": None}):
+            spec.sync = fail
+            try:
+                with self.assertRaises(ProviderError):
+                    connectors.sync(self.conn, "mock.gcal")
+            finally:
+                spec.sync = original
+        row = self.conn.execute("SELECT error FROM connectors WHERE id = 'mock.gcal'").fetchone()
+        self.assertIn("legacy seam is down", row["error"])
 
     def test_sync_requires_connection(self):
         with self.assertRaises(ValueError):

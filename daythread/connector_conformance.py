@@ -21,6 +21,7 @@ import sqlite3
 import subprocess
 import tempfile
 import urllib.error
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
@@ -60,7 +61,10 @@ class _StubTransport:
     def __call__(self, request: Any) -> Any:
         url = getattr(request, "full_url", str(request))
         cursor = _query_value(url, "next_cursor")
-        self.requests.append({"url": url, "cursor": cursor})
+        method = str(getattr(request, "get_method", lambda: "GET")() or "GET")
+        data = getattr(request, "data", None)
+        body = bytes(data).decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else None
+        self.requests.append({"url": url, "method": method, "body": body, "cursor": cursor})
         return self._handler(url, len(self.requests))
 
 
@@ -137,6 +141,51 @@ def _malformed_cursor_transport() -> _StubTransport:
     return _StubTransport(handler)
 
 
+@dataclass(frozen=True)
+class NetworkFixture:
+    """Provider-shaped stubs for one network adapter, one per wire shape.
+
+    ``pages`` is a two-page walk advertising ``cursor``; ``short`` is one pass
+    in ``short_calls`` requests; ``failing`` answers 5xx; ``malformed``
+    advertises a continuation the adapter may not follow.
+    """
+
+    pages: Callable[[], "_StubTransport"]
+    short: Callable[[], "_StubTransport"]
+    failing: Callable[[], "_StubTransport"]
+    malformed: Callable[[], "_StubTransport"]
+    cursor: str = PAGE_CURSOR
+    short_calls: int = 1
+
+
+_FIXTURES: Dict[str, Callable[[], NetworkFixture]] = {}
+
+
+def register_fixture(
+    connector_id: str, factory: Callable[[], NetworkFixture]
+) -> None:
+    """Register the conformance fixture factory for one connector id."""
+    _FIXTURES[connector_id] = factory
+
+
+def get_fixture(connector_id: str) -> Optional[NetworkFixture]:
+    """The fixture for ``connector_id``, or ``None`` when none is registered."""
+    factory = _FIXTURES.get(connector_id)
+    return factory() if factory is not None else None
+
+
+def _github_fixture() -> NetworkFixture:
+    return NetworkFixture(
+        pages=_pages_transport,
+        short=_short_transport,
+        failing=_failing_transport,
+        malformed=_malformed_cursor_transport,
+    )
+
+
+register_fixture("github.notifications", _github_fixture)
+
+
 def _context(
     adapter: connector_adapter.ConnectorAdapter,
     transport: _StubTransport,
@@ -204,13 +253,30 @@ def connector_adapter_signature(secret: str, body: bytes, timestamp: int) -> str
     return connector_adapter.WEBHOOK_SIGNATURE_PREFIX + digest
 
 
-def _is_local_adapter(adapter: connector_adapter.ConnectorAdapter) -> bool:
-    """True when the manifest declares the local (filesystem) provider kind."""
+def _manifest_auth(adapter: connector_adapter.ConnectorAdapter) -> str:
+    """The provider kind the adapter's manifest declares (``""`` when unreadable)."""
     try:
         manifest = adapter.manifest()
     except Exception:  # noqa: BLE001 - the manifest case reports this failure
-        return False
-    return isinstance(manifest, dict) and manifest.get("auth") == "local"
+        return ""
+    if not isinstance(manifest, dict):
+        return ""
+    return str(manifest.get("auth") or "")
+
+
+def _is_local_adapter(adapter: connector_adapter.ConnectorAdapter) -> bool:
+    """True when the manifest declares the local (filesystem) provider kind."""
+    return _manifest_auth(adapter) == "local"
+
+
+def _is_mock_adapter(adapter: connector_adapter.ConnectorAdapter) -> bool:
+    """True when the manifest declares the deterministic mock provider kind."""
+    return _manifest_auth(adapter) == "mock"
+
+
+def _is_offline_adapter(adapter: connector_adapter.ConnectorAdapter) -> bool:
+    """True when the adapter has no transport (local path or mock clock)."""
+    return _manifest_auth(adapter) in ("local", "mock")
 
 
 def _local_fixture(connector_id: str, root: Path) -> Optional[Path]:
@@ -549,12 +615,21 @@ def _input_validation_case(
 def _pagination_case(
     adapter: connector_adapter.ConnectorAdapter,
     conn: sqlite3.Connection,
+    fixture: NetworkFixture,
 ) -> Dict[str, Any]:
-    transport = _pages_transport()
+    transport = fixture.pages()
     ctx = _context(adapter, transport, conn=conn)
     result = adapter.sync(ctx, {})
     requests = list(transport.requests)
-    recorded = [{"cursor": item["cursor"], "url": item["url"]} for item in requests]
+    recorded = [
+        {
+            "cursor": item["cursor"],
+            "url": item["url"],
+            "method": item.get("method"),
+            "body": item.get("body"),
+        }
+        for item in requests
+    ]
     if len(result) < 2:
         return {
             "ok": False,
@@ -573,13 +648,21 @@ def _pagination_case(
             "requests": recorded,
             "items": len(result),
         }
-    second_cursor = requests[1].get("cursor")
-    if second_cursor != PAGE_CURSOR:
+    # The case proves the walk followed page one's cursor, whatever its shape.
+    first, second = requests[0], requests[1]
+    first_carries = fixture.cursor in (first.get("url") or "") or fixture.cursor in (
+        first.get("body") or ""
+    )
+    second_carries = fixture.cursor in (second.get("url") or "") or fixture.cursor in (
+        second.get("body") or ""
+    )
+    if not second_carries or first_carries:
         return {
             "ok": False,
             "reason": (
-                "second request did not pass the provider cursor {} (got {!r})"
-            ).format(PAGE_CURSOR, second_cursor),
+                "the provider continuation {} was not followed: first request "
+                "carried it={}, second request carried it={}"
+            ).format(fixture.cursor, first_carries, second_carries),
             "requests": recorded,
             "items": len(result),
         }
@@ -616,8 +699,9 @@ def _pagination_case(
 def _malformed_cursor_case(
     adapter: connector_adapter.ConnectorAdapter,
     conn: sqlite3.Connection,
+    fixture: NetworkFixture,
 ) -> Dict[str, Any]:
-    transport = _malformed_cursor_transport()
+    transport = fixture.malformed()
     ctx = _context(adapter, transport, conn=conn)
     try:
         result = adapter.sync(ctx, {})
@@ -647,8 +731,9 @@ def _malformed_cursor_case(
 def _provider_error_case(
     adapter: connector_adapter.ConnectorAdapter,
     conn: sqlite3.Connection,
+    fixture: NetworkFixture,
 ) -> Dict[str, Any]:
-    transport = _failing_transport()
+    transport = fixture.failing()
     ctx = _context(adapter, transport, conn=conn)
     try:
         adapter.sync(ctx, {})
@@ -702,19 +787,21 @@ def _provider_error_case(
 
 def _quota_case(
     adapter: connector_adapter.ConnectorAdapter,
+    fixture: NetworkFixture,
 ) -> Dict[str, Any]:
     from . import connectors as host
 
     conn = _scratch_conn()
     try:
+        calls = max(1, int(fixture.short_calls))
         connector_governor.ConnectorGovernor(conn).set_limits(
             adapter.connector_id,
             connector_governor.SYNC_ACTION,
-            rpm=1,
+            rpm=calls,
             daily=100,
-            burst=1,
+            burst=calls,
         )
-        transport = _short_transport()
+        transport = fixture.short()
         ctx = _context(adapter, transport, conn=conn)
         with host._governed(
             conn,
@@ -742,11 +829,11 @@ def _quota_case(
                     ).format(first_calls, len(transport.requests)),
                     "code": exc.code,
                 }
-            if first_calls != 1:
+            if first_calls != fixture.short_calls:
                 return {
                     "ok": False,
-                    "reason": "expected exactly one stub call, recorded {}".format(
-                        first_calls
+                    "reason": "expected {} stub call(s) for one pass, recorded {}".format(
+                        fixture.short_calls, first_calls
                     ),
                     "code": exc.code,
                 }
@@ -771,8 +858,9 @@ def _quota_case(
 def _health_case(
     adapter: connector_adapter.ConnectorAdapter,
     conn: sqlite3.Connection,
+    fixture: Optional[NetworkFixture] = None,
 ) -> Dict[str, Any]:
-    transport = _failing_transport()
+    transport = fixture.failing() if fixture is not None else _failing_transport()
     ctx = _context(adapter, transport, conn=conn)
     result = adapter.health(ctx)
     serialized = json.dumps(result, ensure_ascii=False, default=str)
@@ -968,6 +1056,101 @@ def _webhook_non_ascii_timestamp_case(
     )
 
 
+def _mock_sync_case(adapter: connector_adapter.ConnectorAdapter) -> Dict[str, Any]:
+    """Exercise one deterministic mock pass: no HTTP, no path, cursor kept.
+
+    A mock connector is a pure function of the injected clock, so the pass must
+    never reach the stub, must return items and must hand the host back exactly
+    the cursor it was given — the host persists what the adapter returns, so a
+    pass that invented a cursor would silently drop stored state.
+    """
+    conn = _scratch_conn()
+    try:
+        transport = _short_transport()
+        ctx = _context(adapter, transport, conn=conn)
+        cursor = {"conformance": "kept"}
+        result = adapter.sync(ctx, dict(cursor))
+        if transport.requests:
+            return {
+                "ok": False,
+                "reason": "mock sync reached the HTTP stub {} time(s)".format(
+                    len(transport.requests)
+                ),
+            }
+        if not isinstance(result, connector_adapter.SyncResult):
+            return {"ok": False, "reason": "mock sync did not return a SyncResult"}
+        if not result:
+            return {"ok": False, "reason": "mock sync returned no items"}
+        if dict(result.cursor or {}) != cursor:
+            return {
+                "ok": False,
+                "reason": "mock sync changed the cursor it was handed",
+                "cursor": result.cursor,
+            }
+        if not result.complete or result.capped:
+            return {
+                "ok": False,
+                "reason": "mock sync reported complete={} capped={}".format(
+                    result.complete, result.capped
+                ),
+            }
+        return {
+            "ok": True,
+            "items": len(result),
+            "cursor": result.cursor,
+            "complete": bool(result.complete),
+            "capped": bool(result.capped),
+        }
+    finally:
+        conn.close()
+
+
+def _mock_health_case(
+    adapter: connector_adapter.ConnectorAdapter,
+    conn: sqlite3.Connection,
+) -> Dict[str, Any]:
+    """A mock provider cannot fail, so health must be a structured healthy status."""
+    transport = _short_transport()
+    ctx = _context(adapter, transport, conn=conn)
+    result = adapter.health(ctx)
+    if not isinstance(result, dict):
+        return {"ok": False, "reason": "health returned a non-object status"}
+    if transport.requests:
+        return {
+            "ok": False,
+            "reason": "mock health reached the HTTP stub {} time(s)".format(
+                len(transport.requests)
+            ),
+        }
+    serialized = json.dumps(result, ensure_ascii=False, default=str)
+    if result.get("ok") is not True or result.get("status") != "healthy":
+        return {
+            "ok": False,
+            "reason": "mock health reported ok={!r} status={!r}".format(
+                result.get("ok"), result.get("status")
+            ),
+            "status": result,
+        }
+    missing = [
+        key
+        for key in ("ok", "connector", "status", "checked_at")
+        if key not in result
+    ]
+    if missing:
+        return {
+            "ok": False,
+            "reason": "health status is missing field(s): {}".format(
+                ", ".join(missing)
+            ),
+            "status": result,
+        }
+    if STUB_TOKEN in serialized:
+        return {"ok": False, "reason": "health status leaked the stub credential"}
+    if "traceback" in serialized.lower():
+        return {"ok": False, "reason": "health status leaked a raw traceback"}
+    return {"ok": True, "status": result}
+
+
 def run(
     connector_id: str,
     *,
@@ -991,9 +1174,28 @@ def run(
             )
         )
         return report
+    local = _is_local_adapter(selected)
+    mock = _is_mock_adapter(selected)
+    offline = _is_offline_adapter(selected)
+    fixture: Optional[NetworkFixture] = None
+    if not offline:
+        fixture = get_fixture(connector_id)
+        if fixture is None:
+            # Fail closed: without a provider fixture the transport cases
+            # cannot run, and a network adapter must never be reported as a
+            # pass on the cases that would have exercised it.
+            report["cases"].append(
+                _case(
+                    "adapter_load",
+                    False,
+                    reason="no conformance fixture for connector {}".format(
+                        connector_id
+                    ),
+                )
+            )
+            return report
     conn = _scratch_conn()
     try:
-        local = _is_local_adapter(selected)
         cases = [
             _run_case(
                 "manifest",
@@ -1022,34 +1224,51 @@ def run(
                     lambda: _local_sync_case(connector_id, selected),
                 )
             )
+        elif mock:
+            # A mock connector has no transport, no configured path and no
+            # webhook either: its pass is a pure function of the injected clock.
+            cases.append(
+                _run_case(
+                    "sync_offline",
+                    lambda: _mock_sync_case(selected),
+                )
+            )
         else:
             cases.extend(
                 [
                     _run_case(
                         "sync_pagination",
-                        lambda: _pagination_case(selected, conn),
+                        lambda: _pagination_case(selected, conn, fixture),
                     ),
                     _run_case(
                         "cursor_malformed",
-                        lambda: _malformed_cursor_case(selected, conn),
+                        lambda: _malformed_cursor_case(selected, conn, fixture),
                     ),
                     _run_case(
                         "provider_error",
-                        lambda: _provider_error_case(selected, conn),
+                        lambda: _provider_error_case(selected, conn, fixture),
                     ),
                     _run_case(
                         "quota",
-                        lambda: _quota_case(selected),
+                        lambda: _quota_case(selected, fixture),
                     ),
                 ]
             )
-        cases.append(
-            _run_case(
-                "health",
-                lambda: _health_case(selected, conn),
+        if mock:
+            cases.append(
+                _run_case(
+                    "health",
+                    lambda: _mock_health_case(selected, conn),
+                )
             )
-        )
-        if not local:
+        else:
+            cases.append(
+                _run_case(
+                    "health",
+                    lambda: _health_case(selected, conn, fixture),
+                )
+            )
+        if not offline:
             cases.extend(
                 [
                     _run_case(

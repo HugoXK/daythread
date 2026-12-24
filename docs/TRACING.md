@@ -72,10 +72,25 @@ values raise
 `otel.max_attributes` (default 32), `otel.max_attribute_value`
 (default 256), `otel.endpoint` (default empty), `otel.allow_hosts` (default
 empty), `otel.token` (default empty; `DAYTHREAD_OTEL_TOKEN` wins when set),
+`otel.headers` (default empty; a JSON object of header names to string values),
 `otel.batch_size` (default 100, 1..1000), `otel.buffer_max` (default 1000,
 1..100000) and `otel.timeout` (default 5.0, 0.1..60 seconds). Invalid values
 raise `ValidationError` when read. `otel.enabled` controls local span
 recording only; export is enabled solely by a non-empty `otel.endpoint`.
+
+`otel.headers` accepts at most 16 headers with names of 1-64 characters from
+`[A-Za-z0-9-]`, case-insensitively distinct, and values up to 1024 characters.
+The reserved names `authorization`, `content-type`, `content-length`, `host`,
+`transfer-encoding` and `connection` are refused because bearer authentication
+remains owned by `otel.token` and framing by the HTTP client. A value of the
+form `secret:<vault-name>` is resolved from the encrypted vault at send time;
+a missing entry or a secret reference without a home is a `ValidationError`,
+and a missing crypto extra keeps `CryptoUnavailable`. Header names may appear
+in `status`; no header value, resolved secret or bearer token is printed in
+`config show`, `status`, compliance evidence, results, errors, logs or audit
+rows. Backups omit the `otel.headers` setting, and full backup files are
+created mode `0600`. `config show --reveal` is the explicit opt-in that prints stored settings
+in clear.
 
 When tracing is disabled, span creation is a single boolean/null check: no ids
 are allocated, no context is pushed, no events or metrics are written and no
@@ -120,13 +135,18 @@ socket.
 
 `otel.token`, or `DAYTHREAD_OTEL_TOKEN` when set, becomes
 `Authorization: Bearer <token>` only when non-empty. The token never appears in
-results, status, errors or logs. `flush(conn, *, opener=None)` is the only
-export entry point. With no endpoint it returns `enabled=false` and opens
-nothing. Safe mode refuses with `refused="safe_mode"`; an external freeze
+results, status, errors or logs. `export_headers(conn, home=None)` is the one
+helper that validates and resolves `otel.headers`, then adds that bearer
+header; it returns a fresh dict. `flush(conn, *, opener=None, home=None)` is
+the only export entry point. With no endpoint it returns `enabled=false` and
+opens nothing. Safe mode refuses with `refused="safe_mode"`; an external freeze
 refuses with `"frozen"`. A refusal opens no socket, leaves the cursor and
 counters unchanged and returns `export_ms=0.0`. Configuration failures are
 caught, counted and returned as `error`; sockets and HTTP errors are isolated
-the same way and are never raised.
+the same way and are never raised. A header syntax or secret-resolution
+failure is treated as a configuration failure: no socket is opened, the
+cursor is unchanged, `otel.export_failures` increases, and the same rows are
+retried by the next successful flush.
 
 The existing `events` rows (`source='otel'`, `type='span'`) are the queue and
 `otel.export_cursor` is the last exported rowid. Each successful flush exports
@@ -148,9 +168,30 @@ use canonical JSON as `stringValue`), and status code `1` for `ok`, otherwise
 code `2` with `error_class`/status as `message`. The request is
 `Content-Type: application/json`; the token is not part of the payload.
 
-There is no background thread, automatic export, CLI export command or
-`dt otel test` in slice 2a; those remain slice 2b. `dt otel status` reports the
-export block and the four export counters without the token.
+There is no background export thread, automatic export or CLI export command.
+`dt otel test` is only a loopback self-test whose temporary collector stops when
+it returns. `dt otel status` reports the export block, configured header names
+and the export counters without the token or any header value.
+
+## Testing export with dt otel test
+
+`dt otel test [--json]` calls `otel.self_test(conn, *, home=None, timeout=None)`.
+The self-test starts an in-process fake OTLP collector bound to `127.0.0.1` on
+an ephemeral port, builds one synthetic `run` span with random 32-hex trace and
+16-hex span ids, and POSTs the canonical OTLP JSON through the same payload
+and header path to `/v1/traces`. It checks the collector received HTTP 2xx and
+one span with matching ids, then stops the daemon thread in `finally`. It never
+reads `otel.endpoint`, never uses `otel.enabled`, and writes no event, metric,
+cursor, setting or audit row.
+
+The result has exactly `ok`, `endpoint`, `status`, `bytes`, `spans`, `error`
+and `refused`. `spans` is 1 only on a matching span; `error` is an exception
+class name or `payload_mismatch`; `refused` is `safe_mode` or `frozen` with no
+server started. The CLI prints the JSON document with `--json`; otherwise it
+prints `otel test OK: <endpoint> (<spans> span, <bytes> bytes)` on success or
+`otel test failed: <refused or error or status>` on stderr. Exit code 0 means
+`ok` is true; every refusal or configuration, transport or payload failure
+exits 1.
 
 ## Persistence and verification
 
@@ -169,10 +210,12 @@ dt otel status [--json]
 dt otel enable
 dt otel disable
 dt otel trace <run_id> [--json]
+dt otel test [--json]
 ```
 
-`status` reports the enabled flag, service name, allowlist, caps, sample ratio
-and counters.
+`status` reports the enabled flag, service name, allowlist, caps, sample ratio,
+configured header names (never values) and counters. `test` runs the loopback
+self-test described above and exits non-zero when it fails.
 `enable` and `disable` update the setting and write the audit row. `trace`
 prints the run's span tree ordered by start time, with ids, names, durations,
 status and allowlisted attributes; a run without spans exits 0 and prints
@@ -184,8 +227,8 @@ status and allowlisted attributes; a run without spans exits 0 and prints
   background export.
 - Rows skipped by the bounded queue leave export consideration but remain in
   the local ledger.
-- Per-export headers, CLI export, background flush and `dt otel test` are
-  slice 2b and are not present here.
+- Per-export headers and `dt otel test` are present; CLI export and
+  background flush are not.
 - The runtime's step execution path is instrumented for both sequential and
   parallel workers. A context does not automatically cross into threads that a
   tool starts itself.

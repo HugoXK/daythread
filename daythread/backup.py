@@ -76,7 +76,7 @@ TABLES = (
     "webhook_events",
     "webhook_subscriptions",
 )
-SENSITIVE_SETTING_MARKERS = ("token", "secret", "password", "api_key", "cookie")
+SENSITIVE_SETTING_MARKERS = ("token", "secret", "password", "api_key", "cookie", "otel.headers")
 
 # Typed reasons a restore records for a row it did not write (#289). A row is
 # never dropped from a payload without one of these: "the row is already here"
@@ -145,10 +145,10 @@ def create_backup(
             bundle["signature"] = _signature(data, home, conn)
     stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     path = directory / "daythread-{}.json".format(stamp)
-    path.write_text(
-        json.dumps(bundle, ensure_ascii=False, indent=2, sort_keys=True),
-        encoding="utf-8",
-    )
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    os.fchmod(fd, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(json.dumps(bundle, ensure_ascii=False, indent=2, sort_keys=True))
     obs.audit(conn, "backup.created", actor="user", target=str(path), detail=data["counts"])
     return path
 
