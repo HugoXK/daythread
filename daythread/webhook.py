@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from uuid import uuid4
 
-from . import controls, dlp, obs, proactivity, taint
+from . import controls, dlp, obs, otel, proactivity, taint
 from .crypto import SecretVault
 from .db import (
     canonical,
@@ -243,6 +243,18 @@ def ingest(
     controls.refuse_if_frozen(conn, "external", "webhook ingest")
     if not source or not SOURCE_PATTERN.match(str(source)):
         raise ValidationError("invalid webhook source")
+    with otel.family_span(
+        conn, "webhook.ingest", {"webhook.source": source}
+    ):
+        return _ingest(conn, source, payload, dedupe_key=dedupe_key)
+
+
+def _ingest(
+    conn,
+    source: str,
+    payload: Dict[str, Any],
+    dedupe_key: Optional[str] = None,
+) -> Dict[str, Any]:
     if not isinstance(payload, dict):
         raise ValidationError("payload must be an object")
     if dedupe_key is not None:

@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 from urllib.parse import quote, urlsplit
 
-from . import backup, controls, crypto, events, migrations, net, obs, relay, syncops
+from . import backup, controls, crypto, events, migrations, net, obs, otel, relay, syncops
 from .db import canonical, utc_now
 from .errors import BackupError, DaythreadError, ProviderError
 
@@ -330,6 +330,33 @@ def push(
     since: Any = "auto",
     full: bool = False,
 ) -> Dict[str, Any]:
+    with otel.family_span(conn, "sync.push", {"sync.direction": "push"}):
+        return _push(
+            conn,
+            home,
+            passphrase,
+            relay_url,
+            relay_token,
+            remote_device=remote_device,
+            if_match=if_match,
+            on_conflict=on_conflict,
+            since=since,
+            full=full,
+        )
+
+
+def _push(
+    conn,
+    home: Path,
+    passphrase: str,
+    relay_url: str,
+    relay_token: str,
+    remote_device: Optional[str] = None,
+    if_match: Optional[str] = None,
+    on_conflict: str = "fail",
+    since: Any = "auto",
+    full: bool = False,
+) -> Dict[str, Any]:
     """Upload this device's bundle, delta by default.
 
     ``since="auto"`` uses the push cursor (what this device already uploaded);
@@ -427,6 +454,29 @@ def push(
 
 
 def pull(
+    conn,
+    home: Path,
+    passphrase: str,
+    relay_url: str,
+    relay_token: str,
+    remote_device: Optional[str] = None,
+    replace: bool = False,
+    full: bool = False,
+) -> Dict[str, Any]:
+    with otel.family_span(conn, "sync.pull", {"sync.direction": "pull"}):
+        return _pull(
+            conn,
+            home,
+            passphrase,
+            relay_url,
+            relay_token,
+            remote_device=remote_device,
+            replace=replace,
+            full=full,
+        )
+
+
+def _pull(
     conn,
     home: Path,
     passphrase: str,

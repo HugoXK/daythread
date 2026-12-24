@@ -34,7 +34,7 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 from urllib.parse import quote, urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from . import connector_adapter, connector_governor, controls, net, obs, syncops, taint
+from . import connector_adapter, connector_governor, controls, net, obs, otel, syncops, taint
 from .db import canonical, get_setting, json_load, row_to_dict, utc_now
 from .errors import EgressDenied, ProviderError, ValidationError
 
@@ -3897,6 +3897,22 @@ def call_action(
     arguments: Dict[str, Any],
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
 ) -> Dict[str, Any]:
+    with otel.family_span(
+        conn,
+        "connector.action",
+        {"connector.id": connector_id, "connector.action": action},
+    ):
+        return _call_action(conn, home, connector_id, action, arguments, opener=opener)
+
+
+def _call_action(
+    conn: sqlite3.Connection,
+    home: Optional[Any],
+    connector_id: str,
+    action: str,
+    arguments: Dict[str, Any],
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+) -> Dict[str, Any]:
     controls.refuse_if_safe_mode(conn, "connector {}".format(connector_id))
     controls.refuse_if_frozen(conn, "external", "connector {}".format(connector_id))
     spec = get_connector(connector_id)
@@ -4153,6 +4169,17 @@ def _drop_stored_maildir_rows(
 
 
 def sync(
+    conn: sqlite3.Connection,
+    connector_id: str,
+    now: Optional[datetime] = None,
+    home: Optional[Any] = None,
+    opener: Optional[Callable[[urllib.request.Request], Any]] = None,
+) -> Dict[str, Any]:
+    with otel.family_span(conn, "connector.sync", {"connector.id": connector_id}):
+        return _sync(conn, connector_id, now=now, home=home, opener=opener)
+
+
+def _sync(
     conn: sqlite3.Connection,
     connector_id: str,
     now: Optional[datetime] = None,
