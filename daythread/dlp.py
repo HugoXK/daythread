@@ -69,7 +69,14 @@ _EMAIL_RE = re.compile(
     r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}\.?"
     r"(?![A-Za-z0-9-]|\.[A-Za-z0-9])"
 )
-_CARD_RE = re.compile(r"(?<!\d)(?:\d[ -]?){12,18}\d(?!\d)")
+# A card run only counts at a token boundary: digits adjacent to a letter or
+# digit, or hanging off a hyphen inside an identifier (a UUID, a hash, an id),
+# belong to that longer token, not to a card. Space/hyphen groups inside a card
+# stay permitted (#828).
+_CARD_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?<![A-Za-z0-9]-)(?:\d[ -]?){12,18}\d"
+    r"(?![A-Za-z0-9])(?!-[A-Za-z0-9])"
+)
 
 
 _URL_TRAILING_PUNCTUATION = ".,;:!?\"'"

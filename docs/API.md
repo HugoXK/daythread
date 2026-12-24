@@ -150,7 +150,9 @@ event, ledger or `model.completed` audit row.
 The local API exposes the same deterministic detectors as `dt dlp scan`: API
 keys, GitHub tokens, PEM private keys, JWTs, Slack tokens, URLs with userinfo,
 and high-entropy strings (severity `secret`), plus E.164 phone numbers, email
-addresses and Luhn-valid card numbers (severity `pii`). It is a preflight for a
+addresses and Luhn-valid card numbers (severity `pii`; a card run must stand at
+a non-alphanumeric boundary, so a digit run inside a UUID or hash is not a
+card). It is a preflight for a
 payload that is about to leave the machine, so it sits behind the same bearer
 token and the same loopback Host allowlist as every other `/v1` route.
 
