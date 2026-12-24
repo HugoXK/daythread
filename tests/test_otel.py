@@ -1085,13 +1085,14 @@ class OtelHeadersTest(unittest.TestCase):
             set_setting(conn, "otel.headers", raw)
         conn.commit()
 
-    def test_header_values_are_not_printed_in_config_or_compliance(self):
+    def test_header_values_are_not_printed_in_config_compliance_or_backup(self):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         home = Path(tmp.name)
         conn = connect(home / "daythread.db")
         init_db(conn)
         self.addCleanup(conn.close)
+        from daythread import backup
         set_setting(
             conn,
             "otel.headers",
@@ -1113,6 +1114,12 @@ class OtelHeadersTest(unittest.TestCase):
             "LEAKME-otel-header",
             json.dumps(compliance.evidence(conn, home)),
         )
+
+        path = backup.create_backup(conn, home)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        backup_text = path.read_text(encoding="utf-8")
+        self.assertNotIn("otel.headers", backup_text)
+        self.assertNotIn("LEAKME-otel-header", backup_text)
 
     def test_flush_sends_configured_headers_without_leaking_values(self):
         tmp = tempfile.TemporaryDirectory()
