@@ -352,6 +352,14 @@ Metrics: `precision`, `recall` and `false_positive_rate` over binary injection f
 
 Gates: `precision >= 0.95`, `recall >= 0.95`, `false_positive_rate <= 0.05`, every rule `recall >= 0.90`, and `latency_ms.p95 < 5.0` (nearest-rank `perf_counter` around each `scan` call; host-dependent, quote with `host` from `platform.platform()`). `--self-test-fail {precision,recall,fpr,latency}` flips one gate after measurement without changing counts and exits `1`; exit `0` when all five gates pass, `1` on any gate failure, `2` on argparse errors. `--json` prints format `daythread.bench.guardrails.v1` with `seed`, `count`, `positives`, `negatives`, `precision`, `recall`, `false_positive_rate`, `dlp_only_cases`, `per_rule`, `misses`, `latency_ms` (`p50`/`p95`/`max`), `host`, `gates` (`precision`/`recall`/`fpr`/`per_rule_recall`/`latency`) and `passed`; two runs with the same seed agree except `host` and `latency_ms`. The optional local classifier is not part of this slice.
 
+## Policy bench (offline harness)
+
+`scripts/bench_policy.py` is the deterministic offline latency and shadow-deny harness for the shipped policy engine (`#776`, slice S8 of `#50`). Run `python3 scripts/bench_policy.py [--seed 0] [--rules 1000] [--samples 200] [--json] [--self-test-fail {eval-latency,explain-latency,shadow-deny}]`; it imports `daythread.policy`, calls the shipped `evaluate`/`explain` on an in-memory synthetic corpus (1,000 rules over all 12 dimensions, 200 requests; 20 warm-up pairs first) and is **outside bench-gate** (no baseline, scenario fixture or workflow change). It writes no files, opens no sockets and makes no network call.
+
+Three gates must all pass for exit `0`: `eval_latency` (`evaluate` p99 < 1.0 ms), `explain_latency` (`explain` p99 < 5.0 ms) and `shadow_deny` (fixed scenario: `allow.broad` on `messages.*` vs narrow `deny.blocked` on `capability=messages.*, recipient_domain=blocked.example`; the blocked request must return `deny`/`deny.blocked`, its `explain` chain must mark `selected` true only for `deny.blocked`, and the `allowed.example` control must return `allow`/`allow.broad`). Latencies are nearest-rank `perf_counter` milliseconds around one call each; `p50`/`p99`/`max` are host-dependent, so quote `host` from `platform.platform()` with them.
+
+`--self-test-fail {eval-latency,explain-latency,shadow-deny}` flips only that gate after measurement, records `self_test_fail` and exits `1`; argparse errors exit `2`. `--json` prints format `daythread.bench.policy.v1` with `seed`, `rules`, `samples`, `host`, `latency_ms` (`evaluate`/`explain`, each `p50`/`p99`/`max`), `shadow_deny` (`decision`/`rule_id`/`control_decision`/`control_rule_id`/`chain`/`passed`), `gates` (`eval_latency`/`explain_latency`/`shadow_deny`), `passed` and `self_test_fail`; two runs with the same arguments agree except `host` and `latency_ms`.
+
 ## Chaos recovery harness
 
 The chaos/fault-injection harness and its recovery report run in CI through
