@@ -3132,6 +3132,28 @@ def _migrate_v62(conn: sqlite3.Connection) -> None:
     )
 
 
+def _migrate_v63(conn: sqlite3.Connection) -> None:
+    # #767: content-addressed backup chunk store (#115 S3), additive tables only.
+    _exec_script(
+        conn,
+        """
+        CREATE TABLE IF NOT EXISTS backup_runs (
+            id TEXT PRIMARY KEY, created_at TEXT NOT NULL, schema_version INTEGER NOT NULL,
+            payload_sha256 TEXT NOT NULL, payload_bytes INTEGER NOT NULL,
+            chunk_count INTEGER NOT NULL, chunk_bytes INTEGER NOT NULL,
+            manifest_path TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'complete' CHECK (status IN ('complete', 'pruned')),
+            pruned_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS backup_chunks (
+            run_id TEXT NOT NULL REFERENCES backup_runs(id), idx INTEGER NOT NULL,
+            hash TEXT NOT NULL, size INTEGER NOT NULL, PRIMARY KEY (run_id, idx)
+        );
+        CREATE INDEX IF NOT EXISTS idx_backup_chunks_hash ON backup_chunks(hash);
+        """,
+    )
+
+
 def _migrate_v1(conn: sqlite3.Connection) -> None:
     # Local import: db imports this module lazily inside init_db().
     from .db import SCHEMA
@@ -3410,6 +3432,9 @@ MIGRATIONS: Tuple[Migration, ...] = (
         _migrate_v62,
         destructive=True,
     ),
+    # v63: backup chunk store (#767, #115 S3).  Additive tables; an older binary
+    # cannot read them, so a revert needs a restored copy.
+    Migration(63, "backup chunk store", _migrate_v63, destructive=True),
 )
 
 LATEST_VERSION = MIGRATIONS[-1].version

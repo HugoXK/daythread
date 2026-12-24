@@ -1,3 +1,4 @@
+import hashlib
 import io
 import json
 import tempfile
@@ -844,6 +845,338 @@ class IncrementalChainTest(unittest.TestCase):
         self.assertNotEqual(second["path"], parent)
         self.assertEqual(first["path"].read_bytes(), first_bytes)
         self.assertTrue(parent.exists())
+
+
+class ChunkedBackupTest(unittest.TestCase):
+    """#767: content-addressed backup chunks, manifests and ref-count prune."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.home = self.root / "home"
+        self.home.mkdir()
+        self.conn = connect(self.home / "daythread.db")
+        init_db(self.conn)
+        memory.add_fact(self.conn, "person", "maya", "role", "co-founder")
+        self.conn.executemany(
+            "INSERT INTO tasks(id, title, status, created_at, updated_at) "
+            "VALUES(?, ?, 'open', '2026-01-01', '2026-01-01')",
+            [("t{:03d}".format(i), "Task {}".format(i)) for i in range(450)],
+        )
+        set_setting(self.conn, "model.api_key_ref", "SHOULD_NOT_APPEAR")
+        self.conn.commit()
+
+    def tearDown(self):
+        self.conn.close()
+        self.tmp.cleanup()
+
+    def _chunk_file(self, hash_value):
+        return self.home / "backups" / "chunks" / hash_value[:2] / hash_value
+
+    def _manifest(self, result_or_path, name="manifest.json"):
+        if isinstance(result_or_path, dict) and "path" in result_or_path:
+            return json.loads(result_or_path["path"].read_text(encoding="utf-8"))
+        path = self.root / name
+        path.write_text(json.dumps(result_or_path, ensure_ascii=False), encoding="utf-8")
+        return path
+
+    def _add_task_and_fact(self):
+        self.conn.execute(
+            "INSERT INTO tasks(id, title, status, created_at, updated_at) "
+            "VALUES('t450', 'Task 450', 'open', '2026-01-01', '2026-01-01')"
+        )
+        memory.add_fact(self.conn, "person", "maya", "city", "Lisbon")
+        self.conn.commit()
+
+    def _count(self, sql, params=()):
+        return self.conn.execute(sql, params).fetchone()[0]
+
+    def test_chunked_roundtrip_dedupes_and_audits(self):
+        payload = backup.build_payload(self.conn)
+        result = backup.create_chunked_backup(self.conn, self.home)
+        manifest = self._manifest(result)
+        path = result["path"]
+        self.assertEqual(set(result), {"path", "run_id", "chunk_count", "chunks_written", "chunks_reused", "counts"})
+        keys = {"format", "run_id", "created_at", "schema_version", "payload_format",
+                "payload_checksum", "counts", "chunks"}
+        if crypto.HAVE_CRYPTO:
+            keys |= {"signature_alg", "signature"}
+        self.assertEqual(set(manifest), keys)
+        self.assertEqual(manifest["format"], backup.CHUNK_FORMAT)
+        self.assertEqual(manifest["payload_format"], backup.FORMAT)
+        self.assertEqual(manifest["schema_version"], migrations.LATEST_VERSION)
+        self.assertEqual(
+            (result["run_id"], result["chunk_count"], result["chunks_written"], result["chunks_reused"], result["counts"]),
+            (manifest["run_id"], len(manifest["chunks"]), len(manifest["chunks"]), 0, payload["counts"]),
+        )
+        self.assertEqual((path.stat().st_mode & 0o777, path.parent), (0o600, self.home / "backups"))
+        expected = []
+        for table in backup.TABLES:
+            rows = payload["tables"][table]
+            for start in range(0, len(rows), backup.CHUNK_ROWS):
+                chunk_rows = rows[start:start + backup.CHUNK_ROWS]
+                raw = backup.canonical(chunk_rows).encode("utf-8")
+                expected.append((table, len(chunk_rows), hashlib.sha256(raw).hexdigest(), len(raw)))
+        self.assertEqual([c["idx"] for c in manifest["chunks"]], list(range(len(expected))))
+        self.assertEqual([(c["table"], c["row_count"], c["hash"], c["size"]) for c in manifest["chunks"]], expected)
+        self.assertEqual([c["row_count"] for c in manifest["chunks"] if c["table"] == "tasks"], [200, 200, 50])
+        for chunk in manifest["chunks"]:
+            chunk_file = self._chunk_file(chunk["hash"])
+            self.assertEqual((chunk_file.is_file(), chunk_file.stat().st_mode & 0o777), (True, 0o600))
+        original = dict(payload, created_at=manifest["created_at"])
+        self.assertEqual(manifest["payload_checksum"], backup._checksum(original))
+        run = self.conn.execute("SELECT * FROM backup_runs WHERE id = ?", (manifest["run_id"],)).fetchone()
+        self.assertEqual(
+            (run["status"], run["pruned_at"], run["created_at"], run["schema_version"], run["payload_sha256"],
+             run["payload_bytes"], run["chunk_count"], run["chunk_bytes"], run["manifest_path"]),
+            ("complete", None, manifest["created_at"], manifest["schema_version"], manifest["payload_checksum"],
+             len(backup.canonical(original).encode("utf-8")), len(manifest["chunks"]),
+             sum(c["size"] for c in manifest["chunks"]), str(path.resolve())),
+        )
+        rows = self.conn.execute("SELECT idx, hash, size FROM backup_chunks WHERE run_id = ? ORDER BY idx",
+                                 (manifest["run_id"],)).fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(c["idx"], c["hash"], c["size"]) for c in manifest["chunks"]])
+        detail = json.loads(self.conn.execute(
+            "SELECT detail FROM audit WHERE action = 'backup.created' ORDER BY rowid DESC LIMIT 1").fetchone()["detail"])
+        self.assertEqual(detail, {"kind": "chunked", "run_id": manifest["run_id"],
+                                  "chunk_count": len(manifest["chunks"]), "counts": manifest["counts"]})
+        before = {c["hash"] for c in manifest["chunks"]}
+        self._add_task_and_fact()
+        second = backup.create_chunked_backup(self.conn, self.home)
+        manifest2 = self._manifest(second)
+        after = {c["hash"] for c in manifest2["chunks"]}
+        first_two = [c["hash"] for c in manifest["chunks"] if c["table"] == "tasks"][:2]
+        self.assertTrue(set(first_two) <= after)
+        self.assertGreaterEqual(second["chunks_reused"], 4)
+        self.assertEqual(second["chunk_count"], len(manifest2["chunks"]))
+        self.assertEqual(second["chunks_written"] + second["chunks_reused"], second["chunk_count"])
+        self.assertEqual((second["chunks_written"], second["chunks_reused"]),
+                         (len(after - before), len(after & before)))
+        self.assertNotEqual(second["run_id"], manifest["run_id"])
+
+    def test_chunked_manifest_restores_verifies_drills_and_cli(self):
+        self._add_task_and_fact()
+        set_setting(self.conn, "model.egress", "local_only")
+        expected = backup.build_payload(self.conn)
+        result = backup.create_chunked_backup(self.conn, self.home)
+        path = result["path"]
+        manifest = self._manifest(result)
+        loaded = backup.load_backup(path, home=self.home)
+        self.assertEqual((loaded["format"], loaded["schema_version"], loaded["created_at"], loaded["tables"], loaded["counts"]),
+                         (backup.FORMAT, migrations.LATEST_VERSION, manifest["created_at"], expected["tables"], expected["counts"]))
+        info = backup.verify_backup(path, home=self.home)
+        self.assertEqual((set(info), info["format"], info["counts"], info["encrypted"]),
+                         ({"format", "schema_version", "created_at", "counts", "encrypted"}, backup.FORMAT, expected["counts"], False))
+        fresh = connect(self.root / "fresh" / "daythread.db")
+        init_db(fresh)
+        try:
+            counts = backup.restore_backup(fresh, path, home=self.home)
+            self.assertEqual((counts["tasks"], counts["facts"]), (451, 2))
+            self.assertEqual(
+                (fresh.execute("SELECT COUNT(*) FROM tasks").fetchone()[0],
+                 fresh.execute("SELECT COUNT(*) FROM facts").fetchone()[0],
+                 fresh.execute("SELECT value FROM settings WHERE key = 'model.egress'").fetchone()[0]),
+                (451, 2, "local_only"),
+            )
+            self.assertIsNone(fresh.execute("SELECT value FROM settings WHERE key = 'model.api_key_ref'").fetchone())
+        finally:
+            fresh.close()
+        report = backup.drill_backup(path, home=self.home)
+        self.assertEqual((report["ok"], report["facts"]), (True, 2))
+        code, out, err = run_cli(["--json", "--home", str(self.home), "restore", str(path), "--verify"])
+        self.assertEqual((code, json.loads(out)["counts"]), (0, expected["counts"]), err)
+        code, out, err = run_cli(["--json", "--home", str(self.home), "restore", str(path), "--drill"])
+        report = json.loads(out)
+        self.assertEqual((code, report["ok"], report["facts"]), (0, True, 2), err)
+        code, out, err = run_cli(["--home", str(self.home), "restore", str(path), "--verify"])
+        self.assertEqual(code, 0, err)
+        self.assertTrue(out.startswith("backup OK:"), out)
+        with self.assertRaisesRegex(BackupError, "chunked backup requires the daythread home"):
+            backup.load_backup(path)
+
+    def test_corrupt_and_missing_chunks_fail_closed_and_are_identified(self):
+        result = backup.create_chunked_backup(self.conn, self.home)
+        path, run_id = result["path"], result["run_id"]
+        manifest = self._manifest(result)
+        hashes = sorted({c["hash"] for c in manifest["chunks"]})
+        audit_before = self._count("SELECT COUNT(*) FROM audit")
+        healthy = {"ok": True, "runs": 1, "checked": len(hashes), "missing": [], "corrupt": []}
+        self.assertEqual(backup.verify_backup_chunks(self.conn, self.home), healthy)
+        self.assertEqual(self._count("SELECT COUNT(*) FROM audit"), audit_before)
+        first, second = manifest["chunks"][-1], manifest["chunks"][0]
+        first_bytes = self._chunk_file(first["hash"]).read_bytes()
+        corrupted = bytearray(first_bytes)
+        corrupted[len(corrupted) // 2] ^= 0xFF
+        self._chunk_file(first["hash"]).write_bytes(bytes(corrupted))
+        for call in (lambda: backup.load_backup(path, home=self.home),
+                     lambda: backup.drill_backup(path, home=self.home)):
+            with self.assertRaises(BackupError) as raised:
+                call()
+            self.assertIn("corrupt backup chunk: {}".format(first["hash"]), str(raised.exception))
+        fresh = connect(self.root / "fresh-corrupt" / "daythread.db")
+        init_db(fresh)
+        try:
+            with self.assertRaises(BackupError):
+                backup.restore_backup(fresh, path, home=self.home)
+            self.assertEqual((fresh.execute("SELECT COUNT(*) FROM tasks").fetchone()[0],
+                              fresh.execute("SELECT COUNT(*) FROM facts").fetchone()[0]), (0, 0))
+        finally:
+            fresh.close()
+        corrupt = backup.verify_backup_chunks(self.conn, self.home)
+        self.assertEqual((corrupt["ok"], corrupt["missing"], corrupt["corrupt"]),
+                         (False, [], [{"hash": first["hash"], "expected_size": first["size"],
+                                       "actual_size": len(corrupted), "runs": [run_id]}]))
+        self._chunk_file(first["hash"]).write_bytes(first_bytes)
+        second_bytes = self._chunk_file(second["hash"]).read_bytes()
+        self._chunk_file(second["hash"]).unlink()
+        with self.assertRaisesRegex(BackupError, "missing backup chunk: {}".format(second["hash"])):
+            backup.load_backup(path, home=self.home)
+        missing = backup.verify_backup_chunks(self.conn, self.home)
+        self.assertEqual((missing["ok"], missing["corrupt"], missing["missing"]),
+                         (False, [], [{"hash": second["hash"], "size": second["size"], "runs": [run_id]}]))
+        self._chunk_file(second["hash"]).write_bytes(second_bytes)
+        self.assertEqual(backup.verify_backup_chunks(self.conn, self.home), healthy)
+
+    def test_manifest_tampering_and_schema_refusal(self):
+        result = backup.create_chunked_backup(self.conn, self.home)
+        path = result["path"]
+        signed = self._manifest(result)
+        unsigned = json.loads(json.dumps(signed))
+        for key in ("signature", "signature_alg"):
+            unsigned.pop(key, None)
+        tampered = dict(unsigned, payload_checksum="0" * 64)
+        with self.assertRaisesRegex(BackupError, "backup checksum mismatch"):
+            backup.load_backup(self._manifest(tampered, "bad-checksum.json"), home=self.home, verify_signature=False)
+        cases = (
+            ("missing-hash", lambda m: m["chunks"][0].pop("hash")),
+            ("bad-idx", lambda m: m["chunks"][-1].__setitem__("idx", 99)),
+            ("unknown-table", lambda m: m["chunks"][0].__setitem__("table", "not_a_table")),
+            ("row-count", lambda m: m["chunks"][0].__setitem__("row_count", m["chunks"][0]["row_count"] + 1)),
+        )
+        for name, mutate in cases:
+            manifest = json.loads(json.dumps(unsigned))
+            mutate(manifest)
+            with self.assertRaisesRegex(BackupError, "invalid chunked backup manifest"):
+                backup.load_backup(self._manifest(manifest, "{}.json".format(name)),
+                                   home=self.home)
+        loaded = backup.load_backup(path, home=self.home)
+        newer = json.loads(json.dumps(unsigned))
+        newer["schema_version"] = migrations.LATEST_VERSION + 1
+        newer["payload_checksum"] = backup._checksum(
+            {"format": backup.FORMAT, "schema_version": newer["schema_version"],
+             "created_at": newer["created_at"], "tables": loaded["tables"],
+             "counts": loaded["counts"]}
+        )
+        with self.assertRaisesRegex(BackupError, "backup was created by a newer schema"):
+            backup.load_backup(self._manifest(newer, "newer.json"), home=self.home)
+        if crypto.HAVE_CRYPTO:
+            signed["created_at"] = "2026-01-01T00:00:00+00:00"
+            changed = self._manifest(signed, "bad-signed.json")
+            with self.assertRaisesRegex(BackupError, "backup signature mismatch"):
+                backup.load_backup(changed, home=self.home)
+            with self.assertRaisesRegex(BackupError, "backup checksum mismatch"):
+                backup.load_backup(changed, home=self.home, verify_signature=False)
+        unknown = json.loads(json.dumps(unsigned))
+        unknown["format"] = "daythread.backup.unknown"
+        with self.assertRaisesRegex(BackupError, "unsupported backup format"):
+            backup.load_backup(self._manifest(unknown, "unknown.json"), home=self.home)
+
+    def test_prune_keeps_shared_chunks_by_refcount(self):
+        with mock.patch.object(backup, "utc_now", return_value="2026-01-01T00:00:00+00:00"):
+            first = backup.create_chunked_backup(self.conn, self.home)
+        self._add_task_and_fact()
+        with mock.patch.object(backup, "utc_now", return_value="2026-01-01T00:00:01+00:00"):
+            second = backup.create_chunked_backup(self.conn, self.home)
+        first_path, first_id = first["path"], first["run_id"]
+        second_path, second_id = second["path"], second["run_id"]
+        manifest1, manifest2 = self._manifest(first), self._manifest(second)
+        sizes1 = {c["hash"]: c["size"] for c in manifest1["chunks"]}
+        sizes2 = {c["hash"]: c["size"] for c in manifest2["chunks"]}
+        only_first, shared = set(sizes1) - set(sizes2), set(sizes1) & set(sizes2)
+        self.assertTrue(only_first and shared)
+        empty = {"runs_pruned": [], "runs_kept": [], "chunks_removed": [], "chunks_kept": [],
+                 "bytes_freed": 0, "manifests_removed": [], "errors": []}
+        self.assertEqual(backup.prune_backup_runs(self.conn, self.home, keep=1), {
+            "runs_pruned": [first_id], "runs_kept": [second_id],
+            "chunks_removed": sorted(only_first), "chunks_kept": sorted(shared),
+            "bytes_freed": sum(sizes1[h] for h in only_first),
+            "manifests_removed": [str(first_path.resolve())], "errors": [],
+        })
+        self.assertEqual((first_path.exists(), second_path.exists()), (False, True))
+        for hash_value in only_first:
+            self.assertFalse(self._chunk_file(hash_value).exists())
+        for hash_value in shared:
+            self.assertTrue(self._chunk_file(hash_value).is_file())
+        row = self.conn.execute("SELECT status, pruned_at FROM backup_runs WHERE id = ?", (first_id,)).fetchone()
+        self.assertEqual(row["status"], "pruned")
+        backup._utc_timestamp(row["pruned_at"])
+        self.assertEqual((self._count("SELECT COUNT(*) FROM backup_chunks WHERE run_id = ?", (first_id,)),
+                          self._count("SELECT COUNT(*) FROM audit WHERE action = 'backup.pruned'")), (0, 1))
+        detail = json.loads(self.conn.execute(
+            "SELECT detail FROM audit WHERE action = 'backup.pruned' AND target = ?", (first_id,)).fetchone()["detail"])
+        self.assertEqual(detail, {"chunks_released": len(manifest1["chunks"])})
+        verify = backup.verify_backup_chunks(self.conn, self.home)
+        self.assertEqual((verify["ok"], verify["runs"], verify["checked"]), (True, 1, len(set(sizes2))))
+        self.assertEqual(backup.load_backup(second_path, home=self.home)["format"], backup.FORMAT)
+        fresh = connect(self.root / "fresh-after-prune" / "daythread.db")
+        init_db(fresh)
+        try:
+            self.assertEqual(backup.restore_backup(fresh, second_path, home=self.home)["tasks"], 451)
+        finally:
+            fresh.close()
+        self.assertTrue(backup.drill_backup(second_path, home=self.home)["ok"])
+        audit_before = self._count("SELECT COUNT(*) FROM audit")
+        self.assertEqual(backup.prune_backup_runs(self.conn, self.home, keep=1), empty)
+        self.assertEqual(self._count("SELECT COUNT(*) FROM audit"), audit_before)
+        for bad in (-1, True):
+            with self.assertRaisesRegex(BackupError, "keep must be a non-negative integer"):
+                backup.prune_backup_runs(self.conn, self.home, keep=bad)
+        self.assertTrue(second_path.exists())
+        final = backup.prune_backup_runs(self.conn, self.home, keep=0)
+        self.assertEqual(final, {
+            "runs_pruned": [second_id], "runs_kept": [],
+            "chunks_removed": sorted(set(sizes2)), "chunks_kept": [],
+            "bytes_freed": sum(sizes2.values()),
+            "manifests_removed": [str(second_path.resolve())], "errors": [],
+        })
+        self.assertFalse(second_path.exists())
+        for hash_value in sizes2:
+            self.assertFalse(self._chunk_file(hash_value).exists())
+        self.assertEqual(self._count("SELECT COUNT(*) FROM backup_chunks"), 0)
+        rows = self.conn.execute(
+            "SELECT detail FROM audit WHERE action = 'backup.pruned' AND target = ?", (second_id,)).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(json.loads(rows[0]["detail"]), {"chunks_released": len(manifest2["chunks"])})
+        self.assertEqual(backup.verify_backup_chunks(self.conn, self.home),
+                         {"ok": True, "runs": 0, "checked": 0, "missing": [], "corrupt": []})
+
+    def test_migration_v63_adds_backup_tables_not_in_tables(self):
+        self.assertEqual(migrations.LATEST_VERSION, 63)
+        self.assertEqual(migrations.current_version(self.conn), 63)
+        self.assertEqual({row["name"] for row in self.conn.execute("PRAGMA table_info(backup_runs)")},
+                         {"id", "created_at", "schema_version", "payload_sha256", "payload_bytes",
+                          "chunk_count", "chunk_bytes", "manifest_path", "status", "pruned_at"})
+        self.assertEqual({row["name"] for row in self.conn.execute("PRAGMA table_info(backup_chunks)")},
+                         {"run_id", "idx", "hash", "size"})
+        self.assertEqual([(row["table"], row["from"], row["to"])
+                          for row in self.conn.execute("PRAGMA foreign_key_list(backup_chunks)")],
+                         [("backup_runs", "run_id", "id")])
+        indexes = {row["name"] for row in self.conn.execute("PRAGMA index_list(backup_chunks)")}
+        self.assertIn("idx_backup_chunks_hash", indexes)
+        self.assertNotIn("backup_runs", backup.TABLES)
+        self.assertNotIn("backup_chunks", backup.TABLES)
+        entry = [m for m in migrations.MIGRATIONS if m.version == 63]
+        self.assertEqual(len(entry), 1)
+        self.assertEqual((entry[0].name, entry[0].destructive, entry[0].kind),
+                         ("backup chunk store", True, "ddl"))
+        full = backup.create_backup(self.conn, self.home)
+        fresh = connect(self.root / "fresh-full" / "daythread.db")
+        init_db(fresh)
+        try:
+            counts = backup.restore_backup(fresh, full, home=self.home)
+            self.assertEqual(counts["tasks"], 450)
+        finally:
+            fresh.close()
 
 
 if __name__ == "__main__":

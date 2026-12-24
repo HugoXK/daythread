@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
 from typing import Any, Dict, List, Optional
+from uuid import uuid4
 
 from . import crypto, migrations, obs
 from .db import canonical, row_to_dict, utc_now
@@ -22,6 +23,8 @@ from .errors import BackupError
 FORMAT = "daythread.backup.v1"
 ENC_FORMAT = "daythread.backup.enc.v1"
 INCREMENTAL_FORMAT = "daythread.backup.inc.v1"
+CHUNK_FORMAT = "daythread.backup.chunked.v1"
+CHUNK_ROWS = 200
 MAX_CHAIN_DEPTH = 64
 TABLES = (
     # Parent rows first: restore inserts in this order, so ``facts.entity_id``
@@ -144,6 +147,157 @@ def create_backup(
     return path
 
 
+def _chunk_path(home: Path, hash_value: str) -> Path:
+    return Path(home) / "backups" / "chunks" / hash_value[:2] / hash_value
+
+
+def _is_hash(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and all(char in "0123456789abcdef" for char in value)
+    )
+
+
+def _unlink_quietly(path: Any) -> None:
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
+def _atomic_write(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix=".chunk-", dir=str(path.parent))
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        os.replace(temporary, path)
+    except BaseException:
+        _unlink_quietly(temporary)
+        raise
+
+
+def _write_manifest(directory: Path, manifest: Dict[str, Any]) -> Path:
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    payload = json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True)
+    attempt = 1
+    while True:
+        suffix = "" if attempt == 1 else "-{}".format(attempt)
+        candidate = directory / "daythread-{}-chunked{}.json".format(stamp, suffix)
+        try:
+            fd = os.open(candidate, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            break
+        except FileExistsError:
+            attempt += 1
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+    except BaseException:
+        _unlink_quietly(candidate)
+        raise
+    return candidate
+
+
+def _commit_chunked_run(
+    conn: sqlite3.Connection, manifest: Dict[str, Any], path: Path, data: Dict[str, Any]
+) -> None:
+    previous = conn.isolation_level
+    conn.isolation_level = None
+    begun = False
+    try:
+        conn.execute("BEGIN")
+        begun = True
+        chunks = manifest["chunks"]
+        conn.execute(
+            "INSERT INTO backup_runs(id, created_at, schema_version, payload_sha256, "
+            "payload_bytes, chunk_count, chunk_bytes, manifest_path, status) "
+            "VALUES(?, ?, ?, ?, ?, ?, ?, ?, 'complete')",
+            (
+                manifest["run_id"], manifest["created_at"], manifest["schema_version"],
+                manifest["payload_checksum"], len(canonical(data).encode("utf-8")),
+                len(chunks), sum(chunk["size"] for chunk in chunks),
+                str(Path(path).resolve()),
+            ),
+        )
+        conn.executemany(
+            "INSERT INTO backup_chunks(run_id, idx, hash, size) VALUES(?, ?, ?, ?)",
+            [(manifest["run_id"], c["idx"], c["hash"], c["size"]) for c in chunks],
+        )
+        obs.audit(
+            conn, "backup.created", actor="user", target=str(path),
+            detail={"kind": "chunked", "run_id": manifest["run_id"],
+                    "chunk_count": len(chunks), "counts": manifest["counts"]},
+            commit=False,
+        )
+        conn.execute("COMMIT")
+    except BaseException:
+        if begun and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.isolation_level = previous
+
+
+def create_chunked_backup(
+    conn: sqlite3.Connection, home: Path, out_dir: Optional[Path] = None
+) -> Dict[str, Any]:
+    """Write content-addressed payload chunks and one chunked manifest."""
+    home = Path(home)
+    directory = Path(out_dir) if out_dir else home / "backups"
+    directory.mkdir(parents=True, exist_ok=True)
+    data = build_payload(conn)
+    written: List[Path] = []
+    manifest_path: Optional[Path] = None
+    chunks: List[Dict[str, Any]] = []
+    chunks_written = chunks_reused = 0
+    try:
+        for table in TABLES:
+            rows = data["tables"][table]
+            for start in range(0, len(rows), CHUNK_ROWS):
+                slice_rows = rows[start:start + CHUNK_ROWS]
+                raw = canonical(slice_rows).encode("utf-8")
+                digest = sha256(raw).hexdigest()
+                path = _chunk_path(home, digest)
+                if path.exists():
+                    try:
+                        existing = path.read_bytes()
+                    except OSError:
+                        existing = b""
+                    if len(existing) != len(raw) or sha256(existing).hexdigest() != digest:
+                        raise BackupError("corrupt backup chunk: {}".format(digest))
+                    chunks_reused += 1
+                else:
+                    _atomic_write(path, raw)
+                    written.append(path)
+                    chunks_written += 1
+                chunks.append({"idx": len(chunks), "table": table, "row_count": len(slice_rows),
+                               "hash": digest, "size": len(raw)})
+        manifest: Dict[str, Any] = {
+            "format": CHUNK_FORMAT, "run_id": uuid4().hex,
+            "created_at": data["created_at"], "schema_version": data["schema_version"],
+            "payload_format": FORMAT, "payload_checksum": _checksum(data),
+            "counts": data["counts"], "chunks": chunks,
+        }
+        if crypto.HAVE_CRYPTO:
+            signature = _signature(manifest, home, conn)
+            manifest["signature_alg"] = "hmac-sha256"
+            manifest["signature"] = signature
+        manifest_path = _write_manifest(directory, manifest)
+        _commit_chunked_run(conn, manifest, manifest_path, data)
+        return {"path": manifest_path, "run_id": manifest["run_id"],
+                "chunk_count": len(chunks), "chunks_written": chunks_written,
+                "chunks_reused": chunks_reused, "counts": data["counts"]}
+    except BaseException:
+        if manifest_path is not None:
+            _unlink_quietly(manifest_path)
+        for path in written:
+            _unlink_quietly(path)
+        raise
+
+
 def create_incremental_backup(
     conn: sqlite3.Connection,
     home: Path,
@@ -262,6 +416,10 @@ def _load_raw(
         bundle = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         raise BackupError("cannot read backup: {}".format(exc))
+    if bundle.get("format") == CHUNK_FORMAT:
+        return _load_chunked(
+            bundle, home=home, verify_signature=verify_signature, conn=conn
+        )
     if bundle.get("format") == ENC_FORMAT:
         if not passphrase:
             raise BackupError("encrypted backup requires a passphrase")
@@ -303,6 +461,123 @@ def load_backup(
     if data.get("format") == FORMAT:
         return data
     return _resolve_chain(path, data, home=home, verify_signature=verify_signature, passphrase=passphrase, conn=conn)
+
+
+def _invalid_manifest(reason: str) -> BackupError:
+    return BackupError("invalid chunked backup manifest: {}".format(reason))
+
+
+def _validate_chunked_manifest(manifest: Dict[str, Any]) -> None:
+    def fail(reason: str) -> None:
+        raise _invalid_manifest(reason)
+
+    if not isinstance(manifest.get("run_id"), str) or not manifest["run_id"]:
+        fail("run_id")
+    if not isinstance(manifest.get("created_at"), str) or not manifest["created_at"]:
+        fail("created_at")
+    version = manifest.get("schema_version")
+    if isinstance(version, bool) or not isinstance(version, int) or version < 0:
+        fail("schema_version")
+    if manifest.get("payload_format") != FORMAT:
+        fail("payload_format")
+    if not isinstance(manifest.get("payload_checksum"), str):
+        fail("payload_checksum")
+    counts = manifest.get("counts")
+    if not isinstance(counts, dict) or set(counts) != set(TABLES):
+        fail("counts")
+    for table in TABLES:
+        value = counts[table]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            fail("counts")
+    chunks = manifest.get("chunks")
+    if not isinstance(chunks, list):
+        fail("chunks")
+    index = {name: position for position, name in enumerate(TABLES)}
+    totals = {table: 0 for table in TABLES}
+    last_table, table_rows = -1, []
+    for position, entry in enumerate(chunks):
+        if not isinstance(entry, dict):
+            fail("chunk {}".format(position))
+        idx = entry.get("idx")
+        if isinstance(idx, bool) or not isinstance(idx, int) or idx != position:
+            fail("bad idx")
+        table = entry.get("table")
+        if not isinstance(table, str) or table not in index:
+            fail("unknown table")
+        if index[table] < last_table:
+            fail("table order")
+        if "hash" not in entry:
+            fail("missing hash")
+        if not _is_hash(entry["hash"]):
+            fail("non-hex hash")
+        row_count = entry.get("row_count")
+        if isinstance(row_count, bool) or not isinstance(row_count, int) or not 0 < row_count <= CHUNK_ROWS:
+            fail("row_count")
+        size = entry.get("size")
+        if isinstance(size, bool) or not isinstance(size, int) or size < 0:
+            fail("size")
+        if index[table] > last_table:
+            last_table, table_rows = index[table], []
+        elif table_rows and table_rows[-1] != CHUNK_ROWS:
+            fail("non-contiguous rows")
+        table_rows.append(row_count)
+        totals[table] += row_count
+    for table in TABLES:
+        if totals[table] != counts[table]:
+            fail("row_count does not match counts for {}".format(table))
+
+
+def _load_chunked(
+    manifest: Dict[str, Any],
+    *,
+    home: Optional[Path],
+    verify_signature: bool,
+    conn: Optional[sqlite3.Connection],
+) -> Dict[str, Any]:
+    if home is None:
+        raise BackupError("chunked backup requires the daythread home")
+    signature = manifest.get("signature")
+    if signature and verify_signature:
+        if not crypto.HAVE_CRYPTO:
+            raise BackupError("backup is signed but cryptography is not installed")
+        body = {key: value for key, value in manifest.items()
+                if key not in ("signature_alg", "signature")}
+        if not hmac.compare_digest(signature, _signature(body, Path(home), conn)):
+            raise BackupError("backup signature mismatch")
+    if "signature_alg" in manifest and manifest["signature_alg"] != "hmac-sha256":
+        raise _invalid_manifest("signature_alg")
+    _validate_chunked_manifest(manifest)
+    if manifest["schema_version"] > migrations.LATEST_VERSION:
+        raise BackupError("backup was created by a newer schema")
+    tables: Dict[str, List[Dict[str, Any]]] = {table: [] for table in TABLES}
+    for entry in manifest["chunks"]:
+        hash_value = entry["hash"]
+        path = Path(home) / "backups" / "chunks" / hash_value[:2] / hash_value
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            raise BackupError("missing backup chunk: {}".format(hash_value))
+        except OSError as exc:
+            raise BackupError("cannot read backup chunk: {}: {}".format(hash_value, exc))
+        if len(raw) != entry["size"] or sha256(raw).hexdigest() != hash_value:
+            raise BackupError("corrupt backup chunk: {}".format(hash_value))
+        try:
+            rows = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            raise BackupError("corrupt backup chunk: {}".format(hash_value))
+        if (not isinstance(rows, list) or len(rows) != entry["row_count"]
+                or any(not isinstance(row, dict) for row in rows)):
+            raise BackupError("corrupt backup chunk: {}".format(hash_value))
+        tables[entry["table"]].extend(rows)
+    counts = manifest["counts"]
+    for table in TABLES:
+        if len(tables[table]) != counts[table]:
+            raise _invalid_manifest("row_count does not match counts for {}".format(table))
+    payload = {"format": FORMAT, "schema_version": manifest["schema_version"],
+               "created_at": manifest["created_at"], "tables": tables, "counts": counts}
+    if _checksum(payload) != manifest["payload_checksum"]:
+        raise BackupError("backup checksum mismatch")
+    return payload
 
 
 def _resolve_chain(
@@ -826,6 +1101,123 @@ def _backfill_entity_name_keys(conn: sqlite3.Connection) -> None:
         except ValueError:
             key = str(row["canonical_name"]).casefold()
         conn.execute("UPDATE entities SET name_key = ? WHERE id = ?", (key, row["id"]))
+
+
+def verify_backup_chunks(conn: sqlite3.Connection, home: Path) -> Dict[str, Any]:
+    """Read-only check of every chunk referenced by a complete backup run."""
+    chunks_root = Path(home) / "backups" / "chunks"
+    runs = conn.execute("SELECT COUNT(*) FROM backup_runs WHERE status = 'complete'").fetchone()[0]
+    rows = conn.execute(
+        "SELECT bc.hash, bc.size, bc.run_id FROM backup_chunks bc "
+        "JOIN backup_runs br ON br.id = bc.run_id WHERE br.status = 'complete'"
+    ).fetchall()
+    grouped: Dict[str, Dict[str, Any]] = {}
+    for row in rows:
+        grouped.setdefault(row["hash"], {"size": row["size"], "runs": set()})["runs"].add(row["run_id"])
+    missing: List[Dict[str, Any]] = []
+    corrupt: List[Dict[str, Any]] = []
+    for hash_value in sorted(grouped):
+        group = grouped[hash_value]
+        run_ids = sorted(group["runs"])
+        path = chunks_root / hash_value[:2] / hash_value
+        if not path.exists():
+            missing.append({"hash": hash_value, "size": group["size"], "runs": run_ids})
+            continue
+        try:
+            raw = path.read_bytes()
+        except OSError:
+            corrupt.append({"hash": hash_value, "expected_size": group["size"],
+                            "actual_size": None, "runs": run_ids})
+            continue
+        if len(raw) != group["size"] or sha256(raw).hexdigest() != hash_value:
+            corrupt.append({"hash": hash_value, "expected_size": group["size"],
+                            "actual_size": len(raw), "runs": run_ids})
+    return {"ok": not missing and not corrupt, "runs": runs, "checked": len(grouped),
+            "missing": missing, "corrupt": corrupt}
+
+
+def prune_backup_runs(
+    conn: sqlite3.Connection, home: Path, keep: int = 1
+) -> Dict[str, Any]:
+    """Prune older complete runs and unlink only chunks no run references."""
+    if isinstance(keep, bool) or not isinstance(keep, int) or keep < 0:
+        raise BackupError("keep must be a non-negative integer")
+    home = Path(home)
+    complete = conn.execute(
+        "SELECT id, manifest_path FROM backup_runs WHERE status = 'complete' "
+        "ORDER BY created_at DESC, id DESC"
+    ).fetchall()
+    kept_rows, doomed_rows = complete[:keep], complete[keep:]
+    if not doomed_rows:
+        return {"runs_pruned": [], "runs_kept": [], "chunks_removed": [], "chunks_kept": [],
+                "bytes_freed": 0, "manifests_removed": [], "errors": []}
+    doomed_ids = sorted(row["id"] for row in doomed_rows)
+    kept_ids = sorted(row["id"] for row in kept_rows)
+    released: Dict[str, int] = {}
+    manifests = sorted(row["manifest_path"] for row in doomed_rows)
+    pruned_at = utc_now()
+    previous = conn.isolation_level
+    conn.isolation_level = None
+    begun = False
+    try:
+        conn.execute("BEGIN")
+        begun = True
+        for row in doomed_rows:
+            memberships = conn.execute(
+                "SELECT hash, size FROM backup_chunks WHERE run_id = ?", (row["id"],)
+            ).fetchall()
+            for chunk in memberships:
+                released[chunk["hash"]] = chunk["size"]
+            conn.execute("DELETE FROM backup_chunks WHERE run_id = ?", (row["id"],))
+            conn.execute(
+                "UPDATE backup_runs SET status = 'pruned', pruned_at = ? WHERE id = ?",
+                (pruned_at, row["id"]),
+            )
+            obs.audit(conn, "backup.pruned", actor="user", target=row["id"],
+                      detail={"chunks_released": len(memberships)}, commit=False)
+        conn.execute("COMMIT")
+    except BaseException:
+        if begun and conn.in_transaction:
+            conn.execute("ROLLBACK")
+        raise
+    finally:
+        conn.isolation_level = previous
+    remaining = {row["hash"] for row in conn.execute("SELECT DISTINCT hash FROM backup_chunks")}
+    errors: List[str] = []
+    chunks_removed: List[str] = []
+    chunks_kept: List[str] = []
+    bytes_freed = 0
+    for hash_value in sorted(released):
+        if hash_value in remaining:
+            chunks_kept.append(hash_value)
+            continue
+        path = home / "backups" / "chunks" / hash_value[:2] / hash_value
+        try:
+            path.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as exc:
+            errors.append(str(exc))
+            continue
+        chunks_removed.append(hash_value)
+        bytes_freed += released[hash_value]
+        try:
+            path.parent.rmdir()
+        except OSError:
+            pass
+    manifests_removed: List[str] = []
+    for raw_path in manifests:
+        try:
+            Path(raw_path).unlink()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            errors.append(str(exc))
+            continue
+        manifests_removed.append(raw_path)
+    return {"runs_pruned": doomed_ids, "runs_kept": kept_ids,
+            "chunks_removed": chunks_removed, "chunks_kept": chunks_kept,
+            "bytes_freed": bytes_freed, "manifests_removed": manifests_removed, "errors": errors}
 
 
 def _checksum(data: Dict[str, Any]) -> str:
