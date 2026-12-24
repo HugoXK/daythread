@@ -2,6 +2,7 @@ import hashlib
 import io
 import json
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import timedelta
@@ -1171,6 +1172,65 @@ class ChunkedBackupTest(unittest.TestCase):
         self.assertEqual(set(result["chunks_removed"]), only_first - {missing})
         self.assertEqual(result["bytes_freed"], sum(sizes[h] for h in only_first - {missing}))
         self.assertEqual(result["errors"], [])
+
+    def test_prune_and_concurrent_backup_do_not_race_on_chunks(self):
+        backup.create_chunked_backup(self.conn, self.home)
+        self._add_task_and_fact()
+        backup.create_chunked_backup(self.conn, self.home)
+        chunk_root = (self.home / "backups" / "chunks").resolve()
+        paused, resume = threading.Event(), threading.Event()
+        original_unlink = Path.unlink
+
+        def slow_unlink(path, *args, **kwargs):
+            target = Path(path)
+            if (threading.current_thread().name == "prune-race"
+                    and str(target.resolve()).startswith(str(chunk_root))
+                    and not paused.is_set()):
+                paused.set()
+                resume.wait(10)
+            return original_unlink(path, *args, **kwargs)
+
+        created = {}
+        creator_done = threading.Event()
+
+        def create_in_thread():
+            conn = connect(self.home / "daythread.db")
+            try:
+                created["value"] = backup.create_chunked_backup(conn, self.home)
+            finally:
+                conn.close()
+            creator_done.set()
+
+        pruned = {}
+
+        def prune_in_thread():
+            conn = connect(self.home / "daythread.db")
+            try:
+                pruned["value"] = backup.prune_backup_runs(conn, self.home, keep=0)
+            finally:
+                conn.close()
+
+        pruner = threading.Thread(target=prune_in_thread, name="prune-race")
+        creator = threading.Thread(target=create_in_thread, name="create-race")
+        with mock.patch.object(Path, "unlink", slow_unlink):
+            pruner.start()
+            try:
+                self.assertTrue(paused.wait(10), "prune did not reach the chunk unlink")
+                creator.start()
+                creator_done.wait(2)
+            finally:
+                resume.set()
+                pruner.join(10)
+                creator.join(10)
+        self.assertFalse(pruner.is_alive())
+        self.assertFalse(creator.is_alive())
+        self.assertIn("value", pruned)
+        self.assertIn("value", created)
+        verify = backup.verify_backup_chunks(self.conn, self.home)
+        self.assertEqual((verify["ok"], verify["runs"], verify["missing"], verify["corrupt"]),
+                         (True, 1, [], []))
+        loaded = backup.load_backup(created["value"]["path"], home=self.home)
+        self.assertEqual(loaded["format"], backup.FORMAT)
 
     def test_migration_v63_adds_backup_tables_not_in_tables(self):
         self.assertEqual(migrations.LATEST_VERSION, 63)

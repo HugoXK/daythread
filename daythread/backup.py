@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -13,8 +14,13 @@ import time
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterator, List, Optional
 from uuid import uuid4
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - Windows fallback
+    fcntl = None
 
 from . import crypto, migrations, obs
 from .db import canonical, row_to_dict, utc_now
@@ -151,6 +157,30 @@ def _chunk_path(home: Path, hash_value: str) -> Path:
     return Path(home) / "backups" / "chunks" / hash_value[:2] / hash_value
 
 
+@contextlib.contextmanager
+def _chunk_lock(home: Path) -> Iterator[None]:
+    """Serialize chunk writers and pruners for one home.
+
+    A backup reuses a chunk file whenever the file exists; a concurrent prune
+    only looks at its DB references. Without a shared lock the writer can reuse
+    a chunk the prune is about to unlink and leave its new run unrestorable.
+    ``flock`` is released by the kernel if a process dies, so a crash cannot
+    wedge later backups.
+    """
+    directory = Path(home) / "locks"
+    directory.mkdir(parents=True, exist_ok=True)
+    path = directory / "backup-chunks.lock"
+    handle = open(path, "a+")
+    try:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        if fcntl is not None:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+        handle.close()
+
+
 def _is_hash(value: Any) -> bool:
     return (
         isinstance(value, str)
@@ -248,54 +278,55 @@ def create_chunked_backup(
     home = Path(home)
     directory = Path(out_dir) if out_dir else home / "backups"
     directory.mkdir(parents=True, exist_ok=True)
-    data = build_payload(conn)
-    written: List[Path] = []
-    manifest_path: Optional[Path] = None
-    chunks: List[Dict[str, Any]] = []
-    chunks_written = chunks_reused = 0
-    try:
-        for table in TABLES:
-            rows = data["tables"][table]
-            for start in range(0, len(rows), CHUNK_ROWS):
-                slice_rows = rows[start:start + CHUNK_ROWS]
-                raw = canonical(slice_rows).encode("utf-8")
-                digest = sha256(raw).hexdigest()
-                path = _chunk_path(home, digest)
-                if path.exists():
-                    try:
-                        existing = path.read_bytes()
-                    except OSError:
-                        existing = b""
-                    if len(existing) != len(raw) or sha256(existing).hexdigest() != digest:
-                        raise BackupError("corrupt backup chunk: {}".format(digest))
-                    chunks_reused += 1
-                else:
-                    _atomic_write(path, raw)
-                    written.append(path)
-                    chunks_written += 1
-                chunks.append({"idx": len(chunks), "table": table, "row_count": len(slice_rows),
-                               "hash": digest, "size": len(raw)})
-        manifest: Dict[str, Any] = {
-            "format": CHUNK_FORMAT, "run_id": uuid4().hex,
-            "created_at": data["created_at"], "schema_version": data["schema_version"],
-            "payload_format": FORMAT, "payload_checksum": _checksum(data),
-            "counts": data["counts"], "chunks": chunks,
-        }
-        if crypto.HAVE_CRYPTO:
-            signature = _signature(manifest, home, conn)
-            manifest["signature_alg"] = "hmac-sha256"
-            manifest["signature"] = signature
-        manifest_path = _write_manifest(directory, manifest)
-        _commit_chunked_run(conn, manifest, manifest_path, data)
-        return {"path": manifest_path, "run_id": manifest["run_id"],
-                "chunk_count": len(chunks), "chunks_written": chunks_written,
-                "chunks_reused": chunks_reused, "counts": data["counts"]}
-    except BaseException:
-        if manifest_path is not None:
-            _unlink_quietly(manifest_path)
-        for path in written:
-            _unlink_quietly(path)
-        raise
+    with _chunk_lock(home):
+        data = build_payload(conn)
+        written: List[Path] = []
+        manifest_path: Optional[Path] = None
+        chunks: List[Dict[str, Any]] = []
+        chunks_written = chunks_reused = 0
+        try:
+            for table in TABLES:
+                rows = data["tables"][table]
+                for start in range(0, len(rows), CHUNK_ROWS):
+                    slice_rows = rows[start:start + CHUNK_ROWS]
+                    raw = canonical(slice_rows).encode("utf-8")
+                    digest = sha256(raw).hexdigest()
+                    path = _chunk_path(home, digest)
+                    if path.exists():
+                        try:
+                            existing = path.read_bytes()
+                        except OSError:
+                            existing = b""
+                        if len(existing) != len(raw) or sha256(existing).hexdigest() != digest:
+                            raise BackupError("corrupt backup chunk: {}".format(digest))
+                        chunks_reused += 1
+                    else:
+                        _atomic_write(path, raw)
+                        written.append(path)
+                        chunks_written += 1
+                    chunks.append({"idx": len(chunks), "table": table, "row_count": len(slice_rows),
+                                   "hash": digest, "size": len(raw)})
+            manifest: Dict[str, Any] = {
+                "format": CHUNK_FORMAT, "run_id": uuid4().hex,
+                "created_at": data["created_at"], "schema_version": data["schema_version"],
+                "payload_format": FORMAT, "payload_checksum": _checksum(data),
+                "counts": data["counts"], "chunks": chunks,
+            }
+            if crypto.HAVE_CRYPTO:
+                signature = _signature(manifest, home, conn)
+                manifest["signature_alg"] = "hmac-sha256"
+                manifest["signature"] = signature
+            manifest_path = _write_manifest(directory, manifest)
+            _commit_chunked_run(conn, manifest, manifest_path, data)
+            return {"path": manifest_path, "run_id": manifest["run_id"],
+                    "chunk_count": len(chunks), "chunks_written": chunks_written,
+                    "chunks_reused": chunks_reused, "counts": data["counts"]}
+        except BaseException:
+            if manifest_path is not None:
+                _unlink_quietly(manifest_path)
+            for path in written:
+                _unlink_quietly(path)
+            raise
 
 
 def create_incremental_backup(
@@ -1145,81 +1176,82 @@ def prune_backup_runs(
     if isinstance(keep, bool) or not isinstance(keep, int) or keep < 0:
         raise BackupError("keep must be a non-negative integer")
     home = Path(home)
-    complete = conn.execute(
-        "SELECT id, manifest_path FROM backup_runs WHERE status = 'complete' "
-        "ORDER BY created_at DESC, id DESC"
-    ).fetchall()
-    kept_rows, doomed_rows = complete[:keep], complete[keep:]
-    if not doomed_rows:
-        return {"runs_pruned": [], "runs_kept": [], "chunks_removed": [], "chunks_kept": [],
-                "bytes_freed": 0, "manifests_removed": [], "errors": []}
-    doomed_ids = sorted(row["id"] for row in doomed_rows)
-    kept_ids = sorted(row["id"] for row in kept_rows)
-    released: Dict[str, int] = {}
-    manifests = sorted(row["manifest_path"] for row in doomed_rows)
-    pruned_at = utc_now()
-    previous = conn.isolation_level
-    conn.isolation_level = None
-    begun = False
-    try:
-        conn.execute("BEGIN")
-        begun = True
-        for row in doomed_rows:
-            memberships = conn.execute(
-                "SELECT hash, size FROM backup_chunks WHERE run_id = ?", (row["id"],)
-            ).fetchall()
-            for chunk in memberships:
-                released[chunk["hash"]] = chunk["size"]
-            conn.execute("DELETE FROM backup_chunks WHERE run_id = ?", (row["id"],))
-            conn.execute(
-                "UPDATE backup_runs SET status = 'pruned', pruned_at = ? WHERE id = ?",
-                (pruned_at, row["id"]),
-            )
-            obs.audit(conn, "backup.pruned", actor="user", target=row["id"],
-                      detail={"chunks_released": len(memberships)}, commit=False)
-        conn.execute("COMMIT")
-    except BaseException:
-        if begun and conn.in_transaction:
-            conn.execute("ROLLBACK")
-        raise
-    finally:
-        conn.isolation_level = previous
-    remaining = {row["hash"] for row in conn.execute("SELECT DISTINCT hash FROM backup_chunks")}
-    errors: List[str] = []
-    chunks_removed: List[str] = []
-    chunks_kept: List[str] = []
-    bytes_freed = 0
-    for hash_value in sorted(released):
-        if hash_value in remaining:
-            chunks_kept.append(hash_value)
-            continue
-        path = home / "backups" / "chunks" / hash_value[:2] / hash_value
+    with _chunk_lock(home):
+        complete = conn.execute(
+            "SELECT id, manifest_path FROM backup_runs WHERE status = 'complete' "
+            "ORDER BY created_at DESC, id DESC"
+        ).fetchall()
+        kept_rows, doomed_rows = complete[:keep], complete[keep:]
+        if not doomed_rows:
+            return {"runs_pruned": [], "runs_kept": [], "chunks_removed": [], "chunks_kept": [],
+                    "bytes_freed": 0, "manifests_removed": [], "errors": []}
+        doomed_ids = sorted(row["id"] for row in doomed_rows)
+        kept_ids = sorted(row["id"] for row in kept_rows)
+        released: Dict[str, int] = {}
+        manifests = sorted(row["manifest_path"] for row in doomed_rows)
+        pruned_at = utc_now()
+        previous = conn.isolation_level
+        conn.isolation_level = None
+        begun = False
         try:
-            path.unlink()
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            errors.append(str(exc))
-            continue
-        chunks_removed.append(hash_value)
-        bytes_freed += released[hash_value]
-        try:
-            path.parent.rmdir()
-        except OSError:
-            pass
-    manifests_removed: List[str] = []
-    for raw_path in manifests:
-        try:
-            Path(raw_path).unlink()
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            errors.append(str(exc))
-            continue
-        manifests_removed.append(raw_path)
-    return {"runs_pruned": doomed_ids, "runs_kept": kept_ids,
-            "chunks_removed": chunks_removed, "chunks_kept": chunks_kept,
-            "bytes_freed": bytes_freed, "manifests_removed": manifests_removed, "errors": errors}
+            conn.execute("BEGIN")
+            begun = True
+            for row in doomed_rows:
+                memberships = conn.execute(
+                    "SELECT hash, size FROM backup_chunks WHERE run_id = ?", (row["id"],)
+                ).fetchall()
+                for chunk in memberships:
+                    released[chunk["hash"]] = chunk["size"]
+                conn.execute("DELETE FROM backup_chunks WHERE run_id = ?", (row["id"],))
+                conn.execute(
+                    "UPDATE backup_runs SET status = 'pruned', pruned_at = ? WHERE id = ?",
+                    (pruned_at, row["id"]),
+                )
+                obs.audit(conn, "backup.pruned", actor="user", target=row["id"],
+                          detail={"chunks_released": len(memberships)}, commit=False)
+            conn.execute("COMMIT")
+        except BaseException:
+            if begun and conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+        finally:
+            conn.isolation_level = previous
+        remaining = {row["hash"] for row in conn.execute("SELECT DISTINCT hash FROM backup_chunks")}
+        errors: List[str] = []
+        chunks_removed: List[str] = []
+        chunks_kept: List[str] = []
+        bytes_freed = 0
+        for hash_value in sorted(released):
+            if hash_value in remaining:
+                chunks_kept.append(hash_value)
+                continue
+            path = home / "backups" / "chunks" / hash_value[:2] / hash_value
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                errors.append(str(exc))
+                continue
+            chunks_removed.append(hash_value)
+            bytes_freed += released[hash_value]
+            try:
+                path.parent.rmdir()
+            except OSError:
+                pass
+        manifests_removed: List[str] = []
+        for raw_path in manifests:
+            try:
+                Path(raw_path).unlink()
+            except FileNotFoundError:
+                continue
+            except OSError as exc:
+                errors.append(str(exc))
+                continue
+            manifests_removed.append(raw_path)
+        return {"runs_pruned": doomed_ids, "runs_kept": kept_ids,
+                "chunks_removed": chunks_removed, "chunks_kept": chunks_kept,
+                "bytes_freed": bytes_freed, "manifests_removed": manifests_removed, "errors": errors}
 
 
 def _checksum(data: Dict[str, Any]) -> str:
