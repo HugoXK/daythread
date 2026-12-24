@@ -246,6 +246,11 @@ unchanged and restore, verify or drill the whole chain from that one file.
 
 ## Backup chunks are missing or corrupt
 
+```
+code: backup_error (internal, retryable=false)
+next: Check the backup path and free space, then run `dt backup --out <dir>` again.
+```
+
 A chunked backup (`daythread.backup.chunked.v1`) is a manifest
 `daythread-<stamp>-chunked.json` plus content-addressed chunk files under
 `<home>/backups/chunks/<hash[:2]>/<hash>`. Keep the manifest and its chunk store
