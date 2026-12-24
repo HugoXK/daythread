@@ -5991,6 +5991,8 @@ _SECRET_SETTING_SEGMENTS = frozenset(
 
 def _is_secret_setting(key: str) -> bool:
     """Whether a settings key is masked in command output."""
+    if key.lower() == "otel.headers":
+        return True
     final = key.lower().rsplit(".", 1)[-1]
     return (
         final in _SECRET_SETTING_SEGMENTS

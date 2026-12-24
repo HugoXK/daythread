@@ -1341,6 +1341,11 @@ class OtelSelfTestTest(unittest.TestCase):
             self.assertIn(key, document)
         self.assertNotIn("acme", out)
 
+        code, out, err = self._cli("config", "show")
+        self.assertEqual(code, 0)
+        self.assertIn("otel.headers", out)
+        self.assertNotIn("acme", out)
+
 
 if __name__ == "__main__":
     unittest.main()
