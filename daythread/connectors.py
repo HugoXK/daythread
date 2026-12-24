@@ -1328,36 +1328,17 @@ def _action_mock_write_note(conn, home, token, args, opener=None):
 
 
 def _action_mock_list_events(conn, home, token, args, opener=None):
-    """Return the events the last sync stored; this action is local.
-
-    The declaration advertised ``list_events`` with no handler, so the call
-    failed while the manifest promised it. A read action answers from the
-    connector's own mirror: the sync is what produces the rows.
-    """
-    adapter = connector_adapter.get_adapter("mock.gcal")
-    ctx = _adapter_context(
-        "mock.gcal",
-        datetime.now(timezone.utc),
-        token,
-        opener,
-        conn=conn,
-        home=home,
+    """Answer ``list_events`` from the mirror the last sync stored."""
+    return _local_action_via_adapter(
+        "mock.gcal", "list_events", conn, home, token, args, opener
     )
-    return adapter.action(ctx, "list_events", args)
 
 
 def _action_mock_list_messages(conn, home, token, args, opener=None):
-    """Return the messages the last sync stored; this action is local."""
-    adapter = connector_adapter.get_adapter("mock.gmail")
-    ctx = _adapter_context(
-        "mock.gmail",
-        datetime.now(timezone.utc),
-        token,
-        opener,
-        conn=conn,
-        home=home,
+    """Answer ``list_messages`` from the mirror the last sync stored."""
+    return _local_action_via_adapter(
+        "mock.gmail", "list_messages", conn, home, token, args, opener
     )
-    return adapter.action(ctx, "list_messages", args)
 
 
 def _action_google_calendar_create(conn, home, token, args, opener=None):

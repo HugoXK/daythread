@@ -1,11 +1,4 @@
-"""Deterministic mock connectors on the adapter seam (#83, slice D).
-
-The two mock built-ins must keep their pre-adapter items byte-identical while
-host dispatch moves behind ``ConnectorAdapter``, and the harness must gain the
-offline case a provider with no transport needs.  These tests pin registration,
-manifest and action parity, legacy parity, host dispatch, the read actions the
-manifest already promised, and the fail-closed fixture rule.
-"""
+"""Mock built-ins on the adapter seam (#83, slice D): parity, dispatch, mirror actions and offline conformance."""
 
 import io
 import json
@@ -15,7 +8,7 @@ import sqlite3
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -31,14 +24,7 @@ from daythread.db import init_db
 
 NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
 MOCK_IDS = ("mock.gcal", "mock.gmail")
-OFFLINE_CASES = [
-    "manifest",
-    "actions",
-    "action_unknown",
-    "input_validation",
-    "sync_offline",
-    "health",
-]
+OFFLINE_CASES = ["manifest", "actions", "action_unknown", "input_validation", "sync_offline", "health"]
 
 
 def run_cli(argv):
@@ -54,6 +40,14 @@ def _action_names(connector_id):
         for item in connectors.manifest(connector_id).get("actions", [])
         if isinstance(item, dict) and item.get("name")
     ]
+
+
+def _fake_manifest(connector_id, auth):
+    return {
+        "id": connector_id, "name": "Fake", "version": "1.0.0", "auth": auth,
+        "scopes": [], "actions": [], "description": "", "oauth_provider": "",
+        "local_path": "file",
+    }
 
 
 class MockAdapterTest(unittest.TestCase):
@@ -78,15 +72,9 @@ class MockAdapterTest(unittest.TestCase):
                 adapter = connector_adapter.get_adapter(connector_id)
                 self.assertIsNotNone(adapter)
                 self.assertIsInstance(adapter, connector_adapter._OfflineMockAdapter)
-                _manifest, registry_digest = connector_schema.validate(
-                    connectors.manifest(connector_id)
-                )
-                self.assertEqual(
-                    connector_schema.digest(adapter.manifest()), registry_digest
-                )
-                self.assertEqual(
-                    adapter.action_names(), _action_names(connector_id)
-                )
+                _, digest = connector_schema.validate(connectors.manifest(connector_id))
+                self.assertEqual(connector_schema.digest(adapter.manifest()), digest)
+                self.assertEqual(adapter.action_names(), _action_names(connector_id))
 
     def test_every_declared_mock_action_has_a_host_handler(self):
         for connector_id in MOCK_IDS:
@@ -100,13 +88,10 @@ class MockAdapterTest(unittest.TestCase):
             with self.subTest(connector=connector_id):
                 tmp = tempfile.TemporaryDirectory()
                 self.addCleanup(tmp.cleanup)
+                boom = AssertionError("socket opened")
                 with mock.patch.dict(os.environ, {"HOME": tmp.name}), mock.patch.object(
-                    socket, "socket", side_effect=AssertionError("socket opened")
-                ), mock.patch.object(
-                    socket,
-                    "create_connection",
-                    side_effect=AssertionError("socket opened"),
-                ):
+                    socket, "socket", boom
+                ), mock.patch.object(socket, "create_connection", boom):
                     code, out, err = run_cli(
                         ["connector", "test", connector_id, "--json"]
                     )
@@ -137,6 +122,55 @@ class MockAdapterTest(unittest.TestCase):
                 self.assertTrue(result.complete)
                 self.assertFalse(result.capped)
                 self.assertIsNone(result.next_cursor)
+
+    def test_mock_sync_is_byte_identical_for_a_non_utc_clock(self):
+        non_utc = datetime(2026, 12, 8, 2, 0, tzinfo=timezone(timedelta(hours=8)))
+        for connector_id in MOCK_IDS:
+            with self.subTest(connector=connector_id):
+                adapter = connector_adapter.get_adapter(connector_id)
+                ctx = connector_adapter.ConnectorContext(
+                    connector_id=connector_id, http=lambda *a, **k: None,
+                    clock=lambda: non_utc, conn=None)
+                legacy = list(connectors.get_connector(connector_id).sync(non_utc, None, None, {}))
+                self.assertEqual(list(adapter.sync(ctx, {})), legacy)
+
+    def test_mock_action_handlers_fail_closed_without_a_registered_adapter(self):
+        for connector_id, handler in (
+            ("mock.gcal", connectors._action_mock_list_events),
+            ("mock.gmail", connectors._action_mock_list_messages),
+        ):
+            with self.subTest(connector=connector_id):
+                saved = connector_adapter._ADAPTERS.pop(connector_id, None)
+                try:
+                    with self.assertRaises(errors.ValidationError) as caught:
+                        handler(None, None, None, {}, None)
+                    self.assertIn("no adapter registered", str(caught.exception))
+                finally:
+                    if saved is not None:
+                        connector_adapter._ADAPTERS[connector_id] = saved
+
+    def test_network_fixture_short_calls_two_runs_one_pass_then_refuses(self):
+        class TwoCallAdapter(connector_adapter.ConnectorAdapter):
+            connector_id = "example.twocall"
+            def manifest(self): return {"id": "example.twocall", "actions": []}
+            def action_names(self): return []
+            def sync(self, ctx, cursor):
+                ctx.http("https://example.test/a")
+                ctx.http("https://example.test/b")
+                return connector_adapter.SyncResult([], complete=True, cursor={})
+            def action(self, ctx, name, args): return {}
+            def health(self, ctx): return {"ok": True}
+
+        short = connector_conformance._short_transport
+        fixture = connector_conformance.NetworkFixture(
+            pages=short,
+            short=lambda: connector_conformance._StubTransport(
+                lambda url, n: connector_conformance._response({"n": n})),
+            failing=short, malformed=short, short_calls=2)
+        result = connector_conformance._quota_case(TwoCallAdapter(), fixture)
+        self.assertIs(result["ok"], True)
+        self.assertEqual(result["first_sync_calls"], 2)
+        self.assertEqual(result["http_calls"], 2)
 
     def test_mock_health_is_a_structured_healthy_status(self):
         for connector_id in MOCK_IDS:
@@ -196,9 +230,7 @@ class MockAdapterTest(unittest.TestCase):
 
     def test_read_actions_answer_from_the_stored_mirror(self):
         for connector_id, kind, count in (
-            ("mock.gcal", "calendar", 2),
-            ("mock.gmail", "message", 2),
-        ):
+            ("mock.gcal", "calendar", 2), ("mock.gmail", "message", 2)):
             with self.subTest(connector=connector_id):
                 connectors.connect(self.conn, connector_id)
                 synced = connectors.sync(self.conn, connector_id, now=NOW)
@@ -234,21 +266,9 @@ class MockAdapterTest(unittest.TestCase):
             connector_id = "example.nofixture"
 
             def manifest(self):
-                return {
-                    "id": "example.nofixture",
-                    "name": "No fixture",
-                    "version": "1.0.0",
-                    "auth": "oauth2",
-                    "scopes": [],
-                    "actions": [],
-                    "description": "",
-                    "oauth_provider": "",
-                    "local_path": "file",
-                }
+                return _fake_manifest("example.nofixture", "oauth2")
 
-        report = connector_conformance.run(
-            "example.nofixture", adapter=NoFixtureAdapter()
-        )
+        report = connector_conformance.run("example.nofixture", adapter=NoFixtureAdapter())
         self.assertFalse(report["ok"])
         failed = connector_conformance.failed_cases(report)
         self.assertEqual(failed[0]["name"], "adapter_load")
@@ -258,32 +278,11 @@ class MockAdapterTest(unittest.TestCase):
         class LeakyAdapter(connector_adapter._OfflineMockAdapter):
             connector_id = "mock.leaky"
             ACTIONS = ("list_messages",)
-
-            def manifest(self):
-                return {
-                    "id": "mock.leaky",
-                    "name": "Leaky mock",
-                    "version": "1.0.0",
-                    "auth": "mock",
-                    "scopes": [],
-                    "actions": [{"name": "list_messages", "risk": "read"}],
-                    "description": "",
-                    "oauth_provider": "",
-                    "local_path": "file",
-                }
-
+            def manifest(self): return _fake_manifest("mock.leaky", "mock")
             def _run_sync(self, ctx):
                 ctx.http("https://example.invalid/leak")
-                return [
-                    {
-                        "kind": "message",
-                        "external_id": "leak-1",
-                        "payload": {"sender": "leak"},
-                    }
-                ]
+                return [{"kind": "message", "external_id": "leak-1", "payload": {"sender": "leak"}}]
 
-        report = connector_conformance.run("mock.leaky", adapter=LeakyAdapter())
-        cases = {case["name"]: case for case in report["cases"]}
-        self.assertIn("sync_offline", cases)
+        cases = {c["name"]: c for c in connector_conformance.run("mock.leaky", adapter=LeakyAdapter())["cases"]}
         self.assertFalse(cases["sync_offline"]["ok"])
         self.assertIn("HTTP stub", cases["sync_offline"]["reason"])

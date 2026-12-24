@@ -159,12 +159,7 @@ class ConnectorTest(unittest.TestCase):
         self.assertEqual(len(rows), 2)
 
     def test_sync_failure_is_recorded_and_cleared(self):
-        # ``mock.gcal`` dispatches through its registered adapter, so the seam a
-        # provider failure is injected through is the adapter's pass and not the
-        # registry's legacy ``spec.sync`` callable, which dispatch no longer
-        # calls for an adapter-routed connector. The pinned behaviour is
-        # unchanged: the failure is recorded on the connector row, listed by
-        # ``list_connectors`` and cleared by the next successful sync.
+        # mock.gcal dispatches through its adapter; inject at the adapter pass.
         connectors.connect(self.conn, "mock.gcal")
         adapter = connector_adapter.get_adapter("mock.gcal")
         with mock.patch.object(
@@ -194,10 +189,8 @@ class ConnectorTest(unittest.TestCase):
         connectors.connect(self.conn, "mock.gcal")
         spec = connectors.REGISTRY["mock.gcal"]
         original = spec.sync
-
         def fail(*_args, **_kwargs):
             raise ProviderError("legacy seam is down")
-
         with mock.patch.dict(connector_adapter._ADAPTERS, {"mock.gcal": None}):
             spec.sync = fail
             try:
@@ -205,9 +198,7 @@ class ConnectorTest(unittest.TestCase):
                     connectors.sync(self.conn, "mock.gcal")
             finally:
                 spec.sync = original
-        row = self.conn.execute(
-            "SELECT error FROM connectors WHERE id = 'mock.gcal'"
-        ).fetchone()
+        row = self.conn.execute("SELECT error FROM connectors WHERE id = 'mock.gcal'").fetchone()
         self.assertIn("legacy seam is down", row["error"])
 
     def test_sync_requires_connection(self):

@@ -61,23 +61,10 @@ class _StubTransport:
     def __call__(self, request: Any) -> Any:
         url = getattr(request, "full_url", str(request))
         cursor = _query_value(url, "next_cursor")
-        method = "GET"
-        getter = getattr(request, "get_method", None)
-        if callable(getter):
-            try:
-                method = str(getter())
-            except Exception:  # noqa: BLE001 - a stub request without a method is a GET
-                method = "GET"
-        body: Optional[str] = None
+        method = str(getattr(request, "get_method", lambda: "GET")() or "GET")
         data = getattr(request, "data", None)
-        if isinstance(data, (bytes, bytearray)):
-            try:
-                body = bytes(data).decode("utf-8")
-            except UnicodeDecodeError:
-                body = None
-        self.requests.append(
-            {"url": url, "method": method, "body": body, "cursor": cursor}
-        )
+        body = bytes(data).decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else None
+        self.requests.append({"url": url, "method": method, "body": body, "cursor": cursor})
         return self._handler(url, len(self.requests))
 
 
@@ -156,25 +143,11 @@ def _malformed_cursor_transport() -> _StubTransport:
 
 @dataclass(frozen=True)
 class NetworkFixture:
-    """The provider-shaped stubs one network adapter is conformed against.
+    """Provider-shaped stubs for one network adapter, one per wire shape.
 
-    Every network connector paginates its own way — a ``Link`` header, a
-    ``nextPageToken`` query parameter, an ``@odata.nextLink`` URL or a
-    ``page_token`` — so the transport cases cannot be hardcoded to one wire
-    shape. A fixture supplies the four stubs a case needs:
-
-    ``pages``
-        A two-page walk. The first page must advertise ``cursor`` and the
-        second request must carry it, wherever the provider puts it.
-    ``short``
-        One complete pass in ``short_calls`` requests (the quota case counts
-        them, because a provider that reads one detail per message needs more
-        than one request for a single pass).
-    ``failing``
-        A 5xx answer, used by the provider-error and health cases.
-    ``malformed``
-        A page that advertises a continuation the adapter may not follow, so
-        dropping it would silently truncate the feed.
+    ``pages`` is a two-page walk advertising ``cursor``; ``short`` is one pass
+    in ``short_calls`` requests; ``failing`` answers 5xx; ``malformed``
+    advertises a continuation the adapter may not follow.
     """
 
     pages: Callable[[], "_StubTransport"]
@@ -302,12 +275,7 @@ def _is_mock_adapter(adapter: connector_adapter.ConnectorAdapter) -> bool:
 
 
 def _is_offline_adapter(adapter: connector_adapter.ConnectorAdapter) -> bool:
-    """True when the adapter must never reach the HTTP stub at all.
-
-    A local connector reads a configured path and a mock connector is a pure
-    function of the injected clock: neither has a transport, a token or a
-    webhook, so the transport-only cases would be failures by construction.
-    """
+    """True when the adapter has no transport (local path or mock clock)."""
     return _manifest_auth(adapter) in ("local", "mock")
 
 
@@ -680,10 +648,7 @@ def _pagination_case(
             "requests": recorded,
             "items": len(result),
         }
-    # Where a provider puts its continuation cursor is the adapter's business
-    # (a Link header URL, a pageToken query parameter, a body field), so the
-    # case proves the walk followed page one's cursor instead of asserting one
-    # wire shape: the second request carries it and the first one does not.
+    # The case proves the walk followed page one's cursor, whatever its shape.
     first, second = requests[0], requests[1]
     first_carries = fixture.cursor in (first.get("url") or "") or fixture.cursor in (
         first.get("body") or ""
@@ -828,12 +793,13 @@ def _quota_case(
 
     conn = _scratch_conn()
     try:
+        calls = max(1, int(fixture.short_calls))
         connector_governor.ConnectorGovernor(conn).set_limits(
             adapter.connector_id,
             connector_governor.SYNC_ACTION,
-            rpm=1,
+            rpm=calls,
             daily=100,
-            burst=1,
+            burst=calls,
         )
         transport = fixture.short()
         ctx = _context(adapter, transport, conn=conn)

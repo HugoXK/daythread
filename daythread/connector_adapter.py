@@ -700,12 +700,9 @@ class LocalGitAdapter(_LocalAdapter):
 class _OfflineMockAdapter(ConnectorAdapter):
     """A deterministic development provider on the same protocol.
 
-    A mock connector has no token, no egress, no webhook and no cursor of its
-    own: its pass is a pure function of the injected clock, so the adapter
-    never calls ``ctx.http`` and returns the cursor it was handed unchanged —
-    the host persists exactly the state it already had.  The manifest and the
-    item mapping stay the registry's, so an adapter cannot drift from what the
-    host publishes.
+    No token, egress, webhook or cursor of its own: the pass is a pure function
+    of the injected clock, the cursor is handed back unchanged, and the manifest
+    and item mapping stay the registry's.
     """
 
     ACTIONS: tuple = ()
@@ -775,7 +772,8 @@ class MockGcalAdapter(_OfflineMockAdapter):
     def _run_sync(self, ctx: ConnectorContext) -> List[Dict[str, Any]]:
         from . import connectors as host
 
-        return host._sync_gcal(ctx.now())
+        # The injected clock's value, not ctx.now(): parity keeps the offset.
+        return host._sync_gcal(ctx.clock())
 
     def _run_action(
         self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
@@ -805,7 +803,7 @@ class MockGmailAdapter(_OfflineMockAdapter):
     def _run_sync(self, ctx: ConnectorContext) -> List[Dict[str, Any]]:
         from . import connectors as host
 
-        return host._sync_gmail(ctx.now())
+        return host._sync_gmail(ctx.clock())
 
     def _run_action(
         self, ctx: ConnectorContext, name: str, args: Dict[str, Any]

@@ -246,13 +246,11 @@ expose host storage. Nine first-party adapters are registered today:
 `local.files`, `local.rss`, `local.weather` and `local.git`. The GitHub adapter
 calls hardcoded `api.github.com` URLs plus the
 `_github_next_url` host check; the local adapters read only the absolute path
-configured in `connector.<id>.path` and never call `ctx.http`. The two mock
-adapters are a pure function of the injected clock: they never call `ctx.http`,
-they hand the host back exactly the cursor they were given, and their read
-actions answer from the host mirror. Before slice C
-loads third-party adapter code the seam needs a per-connector host allowlist (or
-credentials stripped on foreign hosts); that is recorded as a slice C follow-up
-on `#83`.
+configured in `connector.<id>.path` and never call `ctx.http`. The mocks are a
+pure function of the injected clock with a mirror-backed read action. Before
+slice C loads third-party adapter code the seam needs a per-connector host
+allowlist (or credentials stripped on foreign hosts); that is recorded as a
+slice C follow-up on `#83`.
 
 The built-in `github.notifications` is routed through the protocol end to end:
 its manifest, sync items, action result (`list_notifications`) and pass flags
@@ -266,13 +264,12 @@ dispatch for `local.ics` (`list_events`), `local.maildir` (`list_messages`),
 action results and stored message taint are byte-identical to the pre-protocol
 implementation. A local adapter refuses a configured path containing `..` before
 any reader runs, and the existing connect/sync symlink and special-file checks
-still run before a read. The two mock built-ins follow the same dispatch for
-`mock.gcal` (`list_events`, `write_note`) and `mock.gmail` (`list_messages`):
-their items are the registry's, the cursor is handed back unchanged, and the
-read actions answer from the rows the last sync stored. The remaining 8 of 17
-registry built-ins keep their current dispatch until later slices. Adapter
-lookup happens at dispatch time and an adapter that cannot be loaded is refused
-before any provider request.
+still run before a read. `mock.gcal` (`list_events`, `write_note`) and
+`mock.gmail` (`list_messages`) follow the same dispatch with registry items and
+an unchanged cursor; read actions answer from the mirror. The remaining 8 of 17
+built-ins keep their current dispatch until later slices. Adapter lookup happens
+at dispatch time and an adapter that cannot be loaded is refused before any
+provider request.
 
 ## Conformance harness and `dt connector test`
 
@@ -309,9 +306,8 @@ current cases are:
   adapter runs one pass with the injected clock and no HTTP call, and the result
   must carry items, the saved path cursor and (for Maildir) its unread ids; a
   missing `git` binary is a named failure here, never a pass or skip;
-- `sync_offline` — mock adapters only: one pass with the injected clock and no
-  HTTP call at all, items returned, the cursor handed back unchanged and
-  `complete`/`capped` reported honestly;
+- `sync_offline` — mock adapters only: one deterministic pass with no HTTP call,
+  items returned and the cursor handed back unchanged;
 - `sync_pagination` — a two-page stub is walked, the second request carries the
   provider `next_cursor` value, all items are returned, `pages` is 2 and the
   final cursor is reported (`next_cursor` is `null`);
@@ -338,15 +334,12 @@ current cases are:
 The local adapters omit the transport-only `sync_pagination`,
 `cursor_malformed`, `provider_error`, `quota` and `webhook_*` cases and run the
 `sync_local` case in their place; the mock adapters omit the same cases, run
-`sync_offline` in their place and report a healthy `health` status, because a
-mock provider has no transport that can fail. A network adapter is conformed
-against a registered provider fixture (`register_fixture` / `get_fixture`): the
-stubs for the two-page walk, the single-pass quota probe, the failing provider
-and the malformed continuation, plus the value the walk must carry forward.
-Future third-party adapters will supply their own fixtures when the cassette
-harness (slice C) lands; until then an id with no adapter, or a network adapter
-with no registered fixture, fails closed with `adapter_load` — a transport case
-that cannot run is never reported as a pass.
+`sync_offline` and report a healthy `health` status. A network adapter is
+conformed against a registered provider fixture (`register_fixture` /
+`get_fixture`): the stubs for the two-page walk, the single-pass quota probe,
+the failing provider and the malformed continuation. Until the cassette harness
+(slice C) lands, an id with no adapter or no registered fixture fails closed
+with `adapter_load` — a transport case that cannot run is never a pass.
 
 ## Bundle signing, publisher trust and the verify gate
 
@@ -493,18 +486,14 @@ manifest and action parity, mutation failures through the CLI, swap-observable
 dispatch, offline items/cursor/actions/taint, legacy parity for RSS/weather/Git,
 the files caps, symlink and `..` refusal before a read, and `dt connector test`
 without a socket or a home write.
-`tests/test_mock_connector_adapters.py` covers the two mock adapters:
-registration and manifest/action parity, a host handler for every declared
-action, `dt connector test` offline for both ids with no socket and no home
-write, legacy item parity and the unchanged cursor, the structured healthy
-status, swap-observable host dispatch, the read actions answered from the stored
-mirror, the `write_note` path under the home, and the fail-closed fixture rule
-(a network adapter with no fixture, and a mock adapter that reaches the stub).
+`tests/test_mock_connector_adapters.py` covers the two mock adapters: parity,
+offline conformance, host dispatch, mirror actions, `write_note`, fail-closed
+fixture loading and the multi-request quota fixture.
 
 Out of scope for slice B: the cassette recording/replay harness, the example
 third-party connector's code, install-from-path and `connector_versions`, and
 the migration of the remaining built-ins. The six local built-ins
 (`local.ics`, `local.maildir`, `local.files`, `local.rss`, `local.weather`,
-`local.git`) moved in `#87` slices 1 and 2, and the two mock built-ins
-(`mock.gcal`, `mock.gmail`) in `#83` slice D; the remaining 8 of 17 registry
-built-ins — the OAuth providers — stay in `#83` slices C and D.
+`local.git`) moved in `#87` slices 1 and 2 and the two mocks in `#83` slice D;
+the remaining 8 of 17 registry built-ins — the OAuth providers — stay in `#83`
+slices C and D.
