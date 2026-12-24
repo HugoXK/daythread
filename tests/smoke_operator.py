@@ -1,0 +1,183 @@
+"""Optional TLS operator smoke test. Run python -m tests.smoke_operator.
+
+Uses a private temporary database, a loopback model fixture and disposable
+credentials. Requires Playwright, Chromium, OpenSSL and Nginx, outside the
+standard-library unit test suite.
+"""
+
+import os
+import secrets
+import socket
+import subprocess
+import tempfile
+from pathlib import Path
+
+from daythread import commitments, ledger, runtime, tasks
+from daythread.db import connect, init_db, set_setting
+from daythread.server import ApiServer
+from tests.test_models import _CapabilityServer
+
+
+def main():
+    from playwright.sync_api import sync_playwright
+
+    nginx = os.environ.get("NGINX_BIN", "nginx")
+    if not __debug__:
+        raise RuntimeError("Run this test with assertions enabled")
+    with tempfile.TemporaryDirectory() as tmp, sync_playwright() as pw:
+        home = Path(tmp)
+        db = home / "test.db"
+        c = connect(db)
+        init_db(c)
+        key = secrets.token_hex(32)
+        password = secrets.token_urlsafe(23)
+        os.environ["DAYTHREAD_UI_PROXY_KEY"] = key
+        server = ApiServer(home, db, port=0).start()
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        subprocess.run(
+            [
+                "openssl",
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                "key.pem",
+                "-out",
+                "cert.pem",
+                "-days",
+                "1",
+                "-subj",
+                "/CN=localhost",
+            ],
+            cwd=tmp,
+            check=True,
+            stderr=subprocess.DEVNULL,
+        )
+        (home / "auth").write_text(
+            "operator:"
+            + subprocess.check_output(
+                ["openssl", "passwd", "-apr1", "-stdin"], input=password.encode()
+            ).decode()
+        )
+        (home / "proxy-key").write_text(f'proxy_set_header X-Daythread-Proxy-Key "{key}";')
+        site = (
+            Path("deploy/nginx/daythread.conf")
+            .read_text()
+            .replace("listen 443", f"listen 127.0.0.1:{port}")
+            .replace("daythread.example.com", "127.0.0.1")
+            .replace("/etc/letsencrypt/live/127.0.0.1/fullchain.pem", tmp + "/cert.pem")
+            .replace("/etc/letsencrypt/live/127.0.0.1/privkey.pem", tmp + "/key.pem")
+            .replace("/etc/nginx/daythread.htpasswd", tmp + "/auth")
+            .replace("/etc/nginx/daythread-proxy-key.conf", tmp + "/proxy-key")
+            .replace(":8765", ":" + str(server.port))
+        )
+        conf = (
+            "daemon off; pid nginx.pid; error_log stderr; events {} http { access_log off; client_body_temp_path body; proxy_temp_path proxy; fastcgi_temp_path fast; uwsgi_temp_path uwsgi; scgi_temp_path scgi;\n"
+            + site
+            + "}"
+        )
+        (home / "nginx.conf").write_text(conf)
+        command = [nginx, "-p", tmp + "/", "-c", tmp + "/nginx.conf", "-e", "stderr"]
+        subprocess.run(command + ["-t"], check=True)
+        proxy = subprocess.Popen(command)
+        try:
+            browser = pw.chromium.launch(
+                executable_path=os.environ.get("CHROMIUM_BIN", "/usr/bin/chromium")
+            )
+            anon = browser.new_context(ignore_https_errors=True)
+            base = f"https://127.0.0.1:{port}"
+            for path, expected in [
+                ("/ui", 401),
+                ("/ui-sw.js", 401),
+                ("/v1/health", 404),
+                ("/favicon.ico", 404),
+            ]:
+                response = anon.request.get(base + path)
+                assert response.status == expected, (path, response.status)
+            assert anon.request.post(base + "/ui/tasks").status == 401
+            print("Anonymous UI + POST refused, API and unrelated paths isolated")
+            context = browser.new_context(
+                ignore_https_errors=True,
+                http_credentials={"username": "operator", "password": password},
+                viewport={"width": 390, "height": 844},
+            )
+            page = context.new_page()
+            page.set_default_timeout(10000)
+            errors = []
+            page.on("pageerror", lambda e: errors.append(str(e)))
+            page.goto(base + "/")
+            page.wait_for_url(base + "/ui")
+            page.goto(base + "/ui/facts")
+            page.fill("input[name=predicate]", "城市")
+            page.fill("input[name=value]", "杭州")
+            page.click('button:text-is("Save fact")')
+            page.wait_for_url("**/ui/facts/*")
+            other = page.context.new_page()
+            other.goto(page.url)
+            for tab, new_value in [(page, "上海"), (other, "北京")]:
+                tab.set_default_timeout(5000)
+                tab.click('summary:text-is("Edit fact")')
+                tab.fill("textarea[name=value]", new_value)
+                tab.click('button:text-is("Save changes")')
+            other.wait_for_selector("[role=alert]")
+            assert "changed" in other.locator("[role=alert]").inner_text()
+            other.close()
+            page.reload()
+            assert page.locator(".fact-value").inner_text() == "上海"
+            print("Persisted Chinese fact and refused stale tab")
+            with _CapabilityServer() as provider:
+                set_setting(c, "model.provider", "local.ollama")
+                set_setting(c, "model.local.base_url", provider.url)
+                set_setting(c, "model.local.model", "llama3.2:1b")
+                c.commit()
+                page.click('a[href="/ui/ask"]')
+                page.fill("textarea[name=prompt]", "你好")
+                page.click('button:text-is("Send question")')
+                page.wait_for_selector("#answer")
+                assert page.locator(".ask-text").inner_text() == "hi there"
+                assert page.evaluate("document.documentElement.scrollWidth") <= 390
+                (payload,) = provider.httpd.chat_bodies
+                assert payload["messages"] == [{"role": "user", "content": "你好"}]
+                print("Ask sent just the explicit question to a loopback test provider")
+            page.goto(base + "/ui/commitments")
+            page.fill("input[name=description]", "准备演示")
+            page.fill("[name=due]", "2099-02-10")
+            page.click('button:text-is("Propose")')
+            page.click('button:text-is("Confirm")')
+            page.click('button:text-is("Complete")')
+            page.wait_for_selector("text=Completed")
+            assert commitments.list_commitments(c)[0]["status"] == "done"
+            print("Commitment proposed, confirmed, completed")
+            for title in ("拒绝测试", "写测试\n检查结果"):
+                page.goto(base + "/ui/tasks")
+                page.click("#task-plan summary")
+                page.fill("[name=titles]", title)
+                page.click('button:text("Review plan")')
+                page.wait_for_url("**/ui/approvals#review-*")
+                assert page.locator("li.sel").get_attribute("id") == page.url.split("#")[1]
+            page.keyboard.press("a")
+            page.wait_for_selector("[data-decision=approve]")
+            page.click('a:text("View outcome")')
+            page.wait_for_url("**/ui/runs/*")
+            page.goto(base + "/ui/approvals")
+            page.keyboard.press("r")
+            page.wait_for_selector("[data-decision=reject]")
+            assert sorted(t["title"] for t in tasks.list_tasks(c)) == sorted(["写测试", "检查结果"])
+            for run in runtime.list_runs(c):
+                assert ledger.verify_run(c, run["id"])[0]
+            assert not errors, errors
+            print("Two plans targeted, approved and rejected via keyboard, ledgers verified")
+            browser.close()
+        finally:
+            proxy.terminate()
+            proxy.wait()
+            server.stop()
+            c.close()
+
+
+if __name__ == "__main__":
+    main()

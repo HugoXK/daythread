@@ -80,3 +80,14 @@ For the relay, create `~/.config/daythread/relay.env` with
 
 Use `dt backup` on a schedule, or snapshot the `/data` volume. Keep
 `master.key` with the database: secrets and signed backups depend on it.
+
+## Local HTTPS acceptance check
+
+From the repository root run `python -m tests.smoke_operator` with Python
+Playwright, Chromium, OpenSSL and Nginx installed. Set `NGINX_BIN` and
+`CHROMIUM_BIN` to override the executable paths. This optional check starts
+temporary loopback services and uses a disposable certificate and credentials.
+It verifies anonymous access denial, an authorized mobile session, stale fact
+edits, a single-message request to a local model fixture, commitment completion,
+approval targeting, rejection and run ledgers. It never needs a production URL
+or a paid provider key.
