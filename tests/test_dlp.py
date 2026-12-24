@@ -68,6 +68,36 @@ class DetectorTableTest(unittest.TestCase):
         self.assertFalse(dlp._luhn_valid("4111 1111 1111 1112"))
 
 
+class CardBoundaryTest(unittest.TestCase):
+    # #828: the 32-hex UUID "2697b3f9d0464416958422625a98e6eb" contains a
+    # Luhn-valid 16-digit run at [9, 25]; none of these tokens is a card.
+    UUID_HEX = "2697b3f9d0464416958422625a98e6eb"
+    UUID_HYPHENATED = "2697b3f9-d046-4416-9584-22625a98e6eb"
+    # UUID v4 shape whose first three groups are all digits and Luhn-valid.
+    UUID_HYPHENATED_DIGITS = "41111111-1111-4115-8111-111111111111"
+    HASH_WITH_CARD_RUN = "sha256:ab4111111111111111cd"
+
+    def test_luhn_valid_digit_runs_inside_hex_tokens_are_not_cards(self):
+        for token in (
+            self.UUID_HEX,
+            self.UUID_HYPHENATED,
+            self.UUID_HYPHENATED_DIGITS,
+            self.HASH_WITH_CARD_RUN,
+        ):
+            with self.subTest(token=token):
+                self.assertNotIn("card_number", kinds('id="{}"'.format(token)))
+                self.assertNotIn("card_number", kinds(token))
+
+    def test_real_cards_still_match_at_token_boundaries(self):
+        for text in (
+            "card 4111 1111 1111 1111 end",
+            "card=4111111111111111",
+            "(4111-1111-1111-1111)",
+        ):
+            with self.subTest(text=text):
+                self.assertIn("card_number", kinds(text))
+
+
 FIXTURE = Path(__file__).parent / "fixtures" / "dlp_sample.txt"
 
 FIXTURE_KINDS = [
