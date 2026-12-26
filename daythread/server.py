@@ -1933,8 +1933,13 @@ def _make_handler(
                 self.send_header(name, value)
             self._send_security_headers(content_security_policy)
             self.send_header("X-Request-Id", request_id)
-            self.end_headers()
-            self.wfile.write(encoded)
+            try:
+                self.end_headers()
+                self.wfile.write(encoded)
+            except (BrokenPipeError, ConnectionResetError):
+                # Navigation can cancel an icon or manifest fetch mid-response.
+                # Never attempt another HTTP response on the closed socket.
+                self.close_connection = True
 
         def _handle_ui_pwa(
             self, path: str, method: str, conn, request_id: str

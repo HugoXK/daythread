@@ -7,6 +7,7 @@ import unittest
 import urllib.error
 import urllib.request
 from pathlib import Path
+from unittest.mock import Mock
 
 from daythread import brief, ui
 from daythread.db import connect, init_db, set_setting
@@ -60,6 +61,19 @@ class PwaTest(unittest.TestCase):
         scripts = re.findall(r'<script nonce="([^"]+)">(.*?)</script>', body, re.S)
         self.assertTrue(scripts)
         return "\n".join(text for _, text in scripts), scripts
+
+    def test_cancelled_static_response_closes_socket_without_second_response(self):
+        send = self.server.httpd.RequestHandlerClass._static
+        for error in (BrokenPipeError, ConnectionResetError):
+            handler = Mock()
+            handler.wfile.write.side_effect = error
+            send(handler, "image/svg+xml", "<svg/>", "req")
+            self.assertIs(handler.close_connection, True)
+            handler.send_response.assert_called_once_with(200)
+        handler = Mock()
+        handler.wfile.write.side_effect = OSError("unrelated")
+        with self.assertRaises(OSError):
+            send(handler, "image/svg+xml", "<svg/>", "req")
 
     def test_manifest_declares_standalone_local_start_and_icon(self):
         status, headers, body = self.request("/ui/manifest.webmanifest")
