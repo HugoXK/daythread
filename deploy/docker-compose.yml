@@ -5,6 +5,7 @@ services:
     command: ["serve", "--host", "0.0.0.0", "--port", "8765"]
     environment:
       DAYTHREAD_HOME: /data
+      DAYTHREAD_UI_PROXY_KEY: ${DAYTHREAD_UI_PROXY_KEY:-}
     volumes:
       - daythread-data:/data
     ports:

@@ -16,7 +16,7 @@ import sqlite3
 import ssl
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -35,8 +35,10 @@ from . import (
     controls,
     dlp,
     events,
+    evidence,
     export,
     human,
+    ledger,
     memory,
     migrations,
     models,
@@ -53,10 +55,11 @@ from . import (
     syncops,
     tasks,
     timers,
+    tools,
     ui,
     webhook,
 )
-from .db import connect, get_setting, init_db, is_initialized, utc_now
+from .db import connect, get_setting, init_db, is_initialized, transaction, utc_now
 from .errors import DaythreadError, PolicyDeniedError, ValidationError, coerce_error, error_for_code
 
 MAX_BODY = 1_048_576
@@ -82,8 +85,7 @@ def _fact_etag(payload: Any) -> str:
     row without touching ``updated_at``; hashing the serialized fact makes every
     visible change produce a new tag and keeps the validator honest.
     """
-    encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")
-    return '"{}"'.format(hashlib.sha256(encoded).hexdigest())
+    return '"{}"'.format(memory.fact_revision(payload))
 
 
 def _entity_tags(value: str) -> list[str]:
@@ -357,6 +359,27 @@ class ApiServer:
         self.httpd.serve_forever()
 
 
+def _calendar_day(value: str) -> date:
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value):
+        raise ValueError("Choose a calendar date in YYYY-MM-DD format.")
+    day = date.fromisoformat(value)
+    if not 1900 <= day.year <= 9998:
+        raise ValueError("Choose a year between 1900 and 9998.")
+    return day
+
+
+def _calendar_time(day: date, value: str) -> datetime:
+    """Interpret wall time in the same local timezone used by Today."""
+    if not re.fullmatch(r"[0-9]{2}:[0-9]{2}", value):
+        raise ValueError("Choose a time in HH:MM format.")
+    wall = datetime.combine(day, datetime.strptime(value, "%H:%M").time())
+    first = wall.replace(fold=0).astimezone()
+    second = wall.replace(fold=1).astimezone()
+    if first.utcoffset() != second.utcoffset() or first.replace(tzinfo=None) != wall:
+        raise ValueError("This time is skipped or repeated by a clock change. Choose another time.")
+    return first
+
+
 def _make_handler(
     home: Path,
     db_path: Path,
@@ -368,6 +391,16 @@ def _make_handler(
         sse_audit if sse_audit is not None else {"count": 0}
     )
     csrf_secret = secrets.token_hex(32)
+    # The page carries its own history. Bind the exact bytes to a one-use
+    # ticket so a client cannot splice in system messages or other tabs.
+    ask_tickets: Dict[str, Tuple[str, float, bytes]] = {}
+    ask_lock = threading.Lock()
+    proxy_key = os.environ.get("DAYTHREAD_UI_PROXY_KEY", "")
+    if proxy_key:
+        if not re.fullmatch("[0-9a-f]{64}", proxy_key):
+            raise ValueError("DAYTHREAD_UI_PROXY_KEY requires 64 lowercase hex characters")
+        # Remote pages must never receive the API credential.
+        ui_embed_token = False
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "daythread/{}".format(__version__)
@@ -399,6 +432,10 @@ def _make_handler(
                 if not self._host_allowed(conn):
                     self._problem(error_for_code("invalid_host"), request_id)
                     return
+                if path == "/ui" or path.startswith("/ui/") or path == "/ui-sw.js":
+                    if not self._ui_access_allowed():
+                        self._problem(error_for_code("unauthorized", "Use the authenticated UI proxy"), request_id)
+                        return
                 if path == "/v1/health":
                     payload = {"ok": True, "version": __version__}
                     try:
@@ -418,6 +455,25 @@ def _make_handler(
                 if path in ("/ui/manifest.webmanifest", "/ui/icon.svg", "/ui-sw.js",
                             "/ui/offline"):
                     self._handle_ui_pwa(path, method, conn, request_id)
+                    return
+                if path == "/ui/calendar" and method == "GET":
+                    if not _ui_enabled(conn):
+                        self._problem(error_for_code("not_found"), request_id)
+                        return
+                    try:
+                        day = _calendar_day(query["day"][0]) if "day" in query else date.today()
+                    except ValueError as exc:
+                        self._problem_page(error_for_code("validation_error", str(exc)), request_id)
+                        return
+                    page_nonce = ui.nonce()
+                    page = ui.calendar_page(conn, ui.csrf_token(csrf_secret, token), page_nonce, day)
+                    self._html(200, page, request_id, page_nonce)
+                    return
+                if path == "/ui/ask/setup" and method in ("GET", "POST"):
+                    self._handle_model_setup(conn, method, request_id)
+                    return
+                if path == "/ui/ask" and method in ("GET", "POST"):
+                    self._handle_ui_ask(conn, method, request_id)
                     return
                 if path == "/ui" and method == "GET":
                     if not _ui_enabled(conn):
@@ -603,6 +659,9 @@ def _make_handler(
                         return
                     self._html(200, fact_html, request_id, page_nonce)
                     return
+                if path == "/ui/facts" and method == "POST":
+                    self._handle_ui_fact_create(conn, request_id)
+                    return
                 if path.startswith("/ui/facts/") and method == "POST":
                     self._handle_ui_fact(path, conn, request_id)
                     return
@@ -644,6 +703,9 @@ def _make_handler(
                         request_id,
                         page_nonce,
                     )
+                    return
+                if method == "POST" and path in ("/ui/task-plans", "/ui/commitments", "/ui/calendar"):
+                    self._handle_ui_proposal(path, conn, request_id)
                     return
                 if path == "/ui/tasks" and method == "POST":
                     self._handle_ui_task_create(conn, request_id)
@@ -816,15 +878,10 @@ def _make_handler(
             overwriting a value it never saw. That is the difference between a
             check followed by an unrelated UPDATE and a conditional write.
             """
-            conn.execute("BEGIN IMMEDIATE")
-            try:
+            with ledger.event_append_lock(), transaction(conn):
+                conn.execute("BEGIN IMMEDIATE")
                 self._require_if_match(conn, fact_id)
-                result = write()
-                conn.commit()
-                return result
-            except Exception:
-                conn.rollback()
-                raise
+                return write()
 
         def _route(
             self,
@@ -1798,6 +1855,25 @@ def _make_handler(
                     )
             raise error_for_code("not_found", path)
 
+        def _ui_access_allowed(self) -> bool:
+            # In proxy mode every request must come through the authenticated
+            # ingress. Never grant access based on a forwarded client address.
+            if proxy_key:
+                keys = self.headers.get_all("X-Daythread-Proxy-Key", [])
+                return (len(keys) == 1 and keys[0].isascii()
+                        and hmac.compare_digest(keys[0], proxy_key))
+            hosts = self.headers.get_all("Host", [])
+            return (
+                len(hosts) == 1
+                and _hostname(hosts[0]).lower() in ("127.0.0.1", "localhost", "::1")
+                and self.client_address[0] in ("127.0.0.1", "::1")
+                and not any(
+                    name.lower() in ("forwarded", "x-real-ip", "x-daythread-proxy-key")
+                    or name.lower().startswith("x-forwarded-")
+                    for name in self.headers
+                )
+            )
+
         def _host_allowed(self, conn) -> bool:
             header = self.headers.get("Host", "")
             if not header:
@@ -1860,8 +1936,13 @@ def _make_handler(
                 self.send_header(name, value)
             self._send_security_headers(content_security_policy)
             self.send_header("X-Request-Id", request_id)
-            self.end_headers()
-            self.wfile.write(encoded)
+            try:
+                self.end_headers()
+                self.wfile.write(encoded)
+            except (BrokenPipeError, ConnectionResetError):
+                # Navigation can cancel an icon or manifest fetch mid-response.
+                # Never attempt another HTTP response on the closed socket.
+                self.close_connection = True
 
         def _handle_ui_pwa(
             self, path: str, method: str, conn, request_id: str
@@ -2111,6 +2192,246 @@ def _make_handler(
             if request_id:
                 self.send_header("X-Request-Id", request_id)
             self.end_headers()
+
+        def _handle_model_setup(self, conn, method: str, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id) if method == "POST" else {}
+            if form is None:
+                return
+            gateway = models.ModelGateway(conn, home=home)
+            status, error, options = 200, "", None
+            try:
+                state = gateway.setup_state()
+            except (DaythreadError, ValueError, TypeError):
+                self._problem_page(error_for_code("validation_error", "Check server model settings."), request_id)
+                return
+            kind = state["kind"]
+            if method == "POST":
+                try:
+                    limit = int(get_setting(conn, "api.rate_limit_per_minute", "120") or 120)
+                except (TypeError, ValueError):
+                    limit = 120
+                if not _rate_limit(conn, token, limit):
+                    self._problem_page(error_for_code("rate_limited"), request_id)
+                    return
+                kind = (form.get("kind") or [""])[-1]
+                revision = (form.get("revision") or [""])[-1]
+                action = (form.get("action") or [""])[-1]
+                allowed = {"csrf", "action", "kind", "revision", "model"}
+                if set(form) - allowed or any(len(values) != 1 for values in form.values()):
+                    status, error = 400, "Invalid setup fields."
+                elif state["blocked"]:
+                    status, error = 403, state["blocked"]
+                elif revision != state["revision"]:
+                    status, error = 409, "Model settings changed. Reload setup and check again."
+                else:
+                    try:
+                        if action == "discover" and kind in models.LOCAL_KINDS:
+                            options = gateway.setup_options(kind, revision)
+                        elif action == "save" and kind in (*models.LOCAL_KINDS, "echo"):
+                            gateway.save_local_setup(kind, (form.get("model") or [""])[-1], revision)
+                            self._redirect("/ui/ask", request_id)
+                            return
+                        else:
+                            status, error = 400, "Choose a supported local runtime."
+                    except ValidationError:
+                        status, error = 409, "Model or configuration changed. Check the installed models again."
+                    except (DaythreadError, ValueError, OSError):
+                        status, error = 502, "Cannot list models. Check that the server can reach the runtime."
+            page_nonce = ui.nonce()
+            page = ui.model_setup_page(conn, ui.csrf_token(csrf_secret, token), page_nonce,
+                                       state, kind, options, error)
+            self._html(status, page, request_id, page_nonce)
+
+        def _handle_ui_ask(self, conn, method: str, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id) if method == "POST" else {}
+            if form is None:
+                return
+            issued = None
+            if method == "POST":
+                with ask_lock:
+                    issued = ask_tickets.pop((form.get("ticket") or [""])[-1], None)
+                if form.get("action") == ["clear"]:
+                    self._redirect("/ui/ask", request_id)
+                    return
+            gateway = models.ModelGateway(conn, home=home)
+            try:
+                preview = gateway.chat_preview()
+            except (ValueError, DaythreadError, TypeError):
+                self._problem_page(error_for_code(
+                    "validation_error", "Check model routing and provider settings."
+                ), request_id)
+                return
+            state = controls.status(conn)
+            preview["paused"] = (
+                bool(state.get("error")) or "all" in state["frozen"]
+                or (preview["remote"] and "external" in state["frozen"])
+            )
+            prompt = (form.get("prompt") or [""])[-1].strip()
+            reply = None
+            history: list[dict[str, str]] = []
+            status, error = 200, ""
+            trimmed = False
+            if method == "POST":
+                encoded = (form.get("history") or [""])[-1]
+                valid = (
+                    issued is not None and issued[1] > time.monotonic()
+                    and issued[0] == preview["revision"]
+                    and hmac.compare_digest(issued[2], hashlib.sha256(encoded.encode()).digest())
+                )
+                if valid and encoded:
+                    # Only JSON produced below can pass the ticket check.
+                    history = json.loads(encoded)
+                if not valid:
+                    status, error = 409, "Conversation expired, changed or already submitted. Review before starting again."
+                elif not prompt or len(prompt) > preview["limit"]:
+                    status, error = 400, "Enter a message within the length limit."
+                elif preview["remote"] and form.get("remote") != ["yes"]:
+                    status, error = 400, "Confirm the remote destinations before sending."
+                elif preview["paused"]:
+                    status, error = 403, "Model requests are paused. Review the freeze in Trust."
+                else:
+                    try:
+                        limit = int(get_setting(conn, "api.rate_limit_per_minute", "120") or 120)
+                    except (TypeError, ValueError):
+                        limit = 120
+                    if not _rate_limit(conn, token, limit):
+                        status, error = 429, "Request limit reached. Try again in a minute."
+                    else:
+                        try:
+                            messages = history + [{"role": "user", "content": prompt}]
+                            while sum(len(m["content"]) for m in messages) > preview["context_limit"]:
+                                messages = messages[2:]
+                                trimmed = True
+                            result = gateway.chat(
+                                messages, use_cache=False, expected_revision=preview["revision"],
+                            )
+                            reply = result.to_dict()
+                            history = messages + [{"role": "assistant", "content": result.text}]
+                            prompt = ""
+                            while (len(history) > 16 or
+                                   sum(len(m["content"]) for m in history) >= preview["context_limit"]):
+                                history = history[2:]
+                                trimmed = True
+                            preview["used"] = gateway.usage_today()
+                        except DaythreadError as exc:
+                            # Provider exception strings can contain headers or echoed input.
+                            status = exc.status
+                            error = {
+                                "budget_exceeded": "Daily token budget reached. Retry after reset.",
+                                "validation_error": "Review the model route and message length before retrying.",
+                                "egress_denied": "Network policy blocked this provider.",
+                            }.get(exc.code, "No answer. Check the provider and model settings before retrying.")
+            # ASCII JSON survives HTML form newline normalization.
+            encoded = json.dumps(history, separators=(",", ":")) if history else ""
+            ticket = secrets.token_hex(24)
+            with ask_lock:
+                if len(ask_tickets) >= 1024:
+                    del ask_tickets[next(iter(ask_tickets))]
+                ask_tickets[ticket] = (
+                    preview["revision"], time.monotonic() + 900,
+                    hashlib.sha256(encoded.encode()).digest(),
+                )
+            page_nonce = ui.nonce()
+            page = ui.ask_page(
+                conn, ui.csrf_token(csrf_secret, token), page_nonce, preview, ticket,
+                prompt=prompt[:preview["limit"]], reply=reply, error=error,
+                history=history, encoded=encoded, trimmed=trimmed,
+            )
+            self._html(status, page, request_id, page_nonce)
+
+        def _handle_ui_proposal(self, path: str, conn, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id)
+            if form is None:
+                return
+
+            def field(name: str) -> str:
+                return (form.get(name) or [""])[-1].strip()
+
+            try:
+                if path == "/ui/commitments":
+                    description = field("description")
+                    party = field("counterparty")
+                    due = field("due")
+                    if len(description) > 500 or len(party) > 120:
+                        raise ValueError("Description or counterparty is too long")
+                    if due and not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", due):
+                        raise ValueError("Use YYYY-MM-DD for the due date")
+                    if due:
+                        datetime.strptime(due, "%Y-%m-%d")
+                    item = commitments.propose(
+                        conn, description, counterparty=party or None,
+                        direction=field("direction"), due_at=due or None,
+                    )
+                    if item["status"] != "proposed":
+                        raise ValueError("This commitment already exists. Change its description or date.")
+                    self._redirect("/ui/commitments", request_id)
+                    return
+
+                key = field("submission")
+                if not re.fullmatch("[0-9a-f]{32}", key):
+                    raise ValueError("Reload the form and submit again.")
+                if path == "/ui/calendar":
+                    action = field("action") or "add"
+                    if action not in ("add", "move", "cancel") or (action == "add" and field("id")):
+                        raise ValueError("Invalid calendar action.")
+                    args: Dict[str, Any] = {}
+                    if action != "add":
+                        row = tools.local_event(conn, field("id"), field("expected"))
+                        args.update(id=row["id"], expected=field("expected"), previous_title=row["title"],
+                                    previous_start=row["start"], previous_end=row["end"])
+                        intent = "{} local event at {}".format(
+                            "Cancel" if action == "cancel" else "Update", row["start"],
+                        )
+                    if action != "cancel":
+                        title = " ".join(field("title").split())
+                        if not 1 <= len(title) <= 120:
+                            raise ValueError("Enter a title of up to 120 characters.")
+                        day = _calendar_day(field("day"))
+                        start = _calendar_time(day, field("start"))
+                        end = _calendar_time(day, field("end"))
+                        if end <= start:
+                            raise ValueError("Choose an end time later on the same day.")
+                        args.update(title=title, start=start.isoformat(), end=end.isoformat())
+                        if action == "add":
+                            intent = "Add local event on {}".format(day.isoformat())
+                        elif all(args[k] == args["previous_" + k] for k in ("title", "start", "end")):
+                            raise ValueError("Change the title or time before reviewing.")
+                    steps = [{"id": "s1", "tool": "calendar." + action, "args": args}]
+                    namespace = "calendar" if action == "add" else "calendar-" + action
+                    content = json.dumps(args, sort_keys=True)
+                else:
+                    titles = [" ".join(line.split()) for line in field("titles").splitlines()
+                              if line.strip()]
+                    if not 1 <= len(titles) <= 10 or any(len(t) > 120 for t in titles):
+                        raise ValueError("Enter 1 to 10 tasks, each up to 120 characters")
+                    steps = [
+                        {"id": "s{}".format(i), "tool": "task.create", "args": {"title": title}}
+                        for i, title in enumerate(titles, 1)
+                    ]
+                    intent = "Create {} local tasks".format(len(steps))
+                    namespace = "tasks"
+                    content = "\n".join(titles)
+                digest = hashlib.sha256(content.encode()).hexdigest()
+                run = runtime.propose_plan(
+                    conn, home, steps, intent=intent, force_approval=True, taint="untrusted",
+                    idempotency_key="ui-{}:{}:{}".format(namespace, key, digest),
+                )
+            except ValueError as exc:
+                self._problem_page(error_for_code("validation_error", str(exc)), request_id)
+                return
+            target = "/ui/runs/" + run["id"]
+            if run["state"] == "pending_approval":
+                target = "/ui/approvals#review-" + run["id"]
+            self._redirect(target, request_id)
 
         def _handle_ui_task_create(self, conn, request_id: str) -> None:
             if not _ui_enabled(conn):
@@ -2388,23 +2709,65 @@ def _make_handler(
                 request_id,
             )
 
+        def _handle_ui_fact_create(self, conn, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id)
+            if form is None:
+                return
+            fields = {}
+            for key, limit in (("subject_type", 32), ("subject_id", 120),
+                               ("predicate", 120), ("value", 2000)):
+                value = (form.get(key) or [""])[-1].strip()
+                if not value or len(value) > limit:
+                    self._problem_page(
+                        error_for_code("validation_error", "Invalid " + key), request_id
+                    )
+                    return
+                fields[key] = value
+            try:
+                fact = memory.add_fact(
+                    conn, fields["subject_type"], fields["subject_id"],
+                    fields["predicate"], fields["value"],
+                )
+            except ValueError as exc:
+                self._problem_page(error_for_code("validation_error", str(exc)), request_id)
+                return
+            self._redirect("/ui/facts/" + fact["id"], request_id)
+
         def _handle_ui_fact(self, path: str, conn, request_id: str) -> None:
             if not _ui_enabled(conn):
                 self._problem(error_for_code("not_found"), request_id)
                 return
             fact_id = path[len("/ui/facts/"):]
-            try:
-                form = self._read_form()
-            except ValueError as exc:
-                self._problem_page(
-                    error_for_code("validation_error", str(exc)), request_id
-                )
-                return
-            if not ui.csrf_ok(csrf_secret, token, (form.get("csrf") or [""])[-1]):
-                self._problem_page(error_for_code("csrf_failed"), request_id)
+            form = self._ui_form(request_id)
+            if form is None:
                 return
             action = (form.get("action") or [""])[-1]
             try:
+                if action == "edit":
+                    predicate = (form.get("predicate") or [""])[-1].strip()
+                    value = (form.get("value") or [""])[-1].strip()
+                    revision = (form.get("revision") or [""])[-1]
+                    if not 1 <= len(predicate) <= 120 or not 1 <= len(value) <= 2000:
+                        self._problem_page(error_for_code(
+                            "validation_error", "Enter a property and a value within the limits."
+                        ), request_id)
+                        return
+                    with ledger.event_append_lock(), transaction(conn):
+                        conn.execute("BEGIN IMMEDIATE")
+                        fact = memory.get_fact(conn, fact_id)
+                        if not ui.editable_text_fact(fact) or revision != memory.fact_revision(fact):
+                            raise ValueError("Fact changed or cannot be edited. Reload it before saving.")
+                        sources = evidence.for_fact(conn, fact_id)
+                        untrusted = any(row.get("taint") == "untrusted" for row in sources)
+                        memory.edit_fact(
+                            conn, fact_id, predicate=predicate, value=value,
+                            taint="untrusted" if untrusted else None,
+                        )
+                    self._redirect("/ui/facts/" + fact_id, request_id)
+                    return
                 if action == "pin":
                     memory.pin_fact(conn, fact_id, pinned=True)
                 elif action == "unpin":

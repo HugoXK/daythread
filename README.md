@@ -95,7 +95,7 @@ open deprecations are indexed in
   smoke, Dockerfile, and CI.
 - **Privacy/DSAR**: per-subject export, soft/hard forget, tombstone purge, and
   audit records.
-- **Dashboard**: `dt ui` serves a loopback dashboard with Today, proactivity,
+- **Dashboard**: `dt ui` serves a loopback dashboard with Today, Ask, Calendar, proactivity,
   commitments, approvals, runs (each run recomputes its hash chain on open),
   conflicts, memory, inbox, tasks, connections, trust and system pages, plus a
   PWA manifest and an offline page ([`docs/UI.md`](docs/UI.md)). The API bearer
@@ -581,9 +581,9 @@ The API includes request IDs (`X-Request-Id`), per-token rate limiting
 `/v1/events` SSE stream.
 
 Everything except `/v1/health`, the `/ui` pages and webhook delivery needs the
-bearer token. The dashboard pages are served before that check, so a
-non-loopback `dt serve --host` exposes them without a token: publish loopback
-only, or put TLS and authentication in front.
+bearer token. The dashboard checks the loopback peer and local Host by default.
+For remote UI access, follow the [authenticated TLS proxy setup](deploy/README.md).
+Proxy mode requires a dedicated upstream key and disables bearer embedding.
 
 ## Safety model
 

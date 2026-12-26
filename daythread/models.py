@@ -358,6 +358,7 @@ class EchoProvider:
 
 class OpenAICompatibleProvider:
     name = "openai.compatible"
+    chat_path = "/chat/completions"
     local = False
     supports_response_format = True
     supports_tools = True
@@ -405,7 +406,7 @@ class OpenAICompatibleProvider:
         if tools is not None and getattr(self, "supports_tools", True):
             payload["tools"] = tools
         request = urllib.request.Request(
-            "{}/chat/completions".format(self.base_url),
+            self.base_url + self.chat_path,
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
@@ -516,7 +517,7 @@ class OpenAICompatibleProvider:
         }
         payload.update(self._payload_extra())
         request = urllib.request.Request(
-            "{}/chat/completions".format(self.base_url),
+            self.base_url + self.chat_path,
             data=json.dumps(payload).encode("utf-8"),
             headers={
                 "Content-Type": "application/json",
@@ -671,6 +672,7 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
     """
 
     name = "local.ollama"
+    chat_path = "/v1/chat/completions"
     kind = "ollama"
     local = True
     supports_response_format = False
@@ -771,7 +773,9 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
             elif reason in ("connect_failed", "read_failed", "dns_failed", "timeout"):
                 message = (
                     "model.local.base_url is unreachable at {}: {}; start the "
-                    "runtime with `ollama serve`".format(url, exc)
+                    "runtime with `{}`".format(
+                        url, exc, "llama-server -m <model.gguf>" if self.kind == "llamacpp" else "ollama serve"
+                    )
                 )
             else:
                 message = (
@@ -1766,6 +1770,96 @@ class ModelGateway:
                 chain.append(pair)
         return normalized_task, chain, decision
 
+    def setup_state(self) -> Dict[str, Any]:
+        """Only manage single-provider local workspaces. Never replace a route policy."""
+        config = self.config()
+        state = controls.status(self.conn)
+        local = config["local"]
+        routes = _setting(self.conn, "model.routes")
+        blocked = ""
+        if state.get("error") or "all" in state["frozen"]:
+            blocked = "Model setup is paused. Check Trust before continuing."
+        elif (config["provider"] not in ("local.echo", *_LOCAL_RUNTIME_PROVIDERS)
+              or config["fallback"] or routes.strip()):
+            blocked = "Custom routing or an external provider is configured. Manage it on the server."
+        elif not net.is_loopback_host(_local_endpoint_host(config)):
+            blocked = "Web setup requires a loopback runtime. Manage remote hosts on the server."
+        return {
+            "provider": config["provider"], "model": local["model"], "kind": local["kind"],
+            "blocked": blocked,
+            "revision": sha256(canonical([local, config["provider"], config["model"],
+                                          config["fallback"], routes, config["egress"]]).encode()).hexdigest(),
+        }
+
+    def setup_options(self, kind: str, revision: str) -> List[str]:
+        self._check_setup(revision)
+        config = self.config()
+        # Even a concurrent settings change must not turn discovery into egress.
+        config["egress"] = "local_only"
+        provider = _local_provider_for_kind(self.conn, config, kind)
+        names = provider.list_local_models()
+        return sorted({name for name in names if 0 < len(name) <= 256
+                       and name.isprintable() and name == name.strip()})[:200]
+
+    def _check_setup(self, revision: str) -> None:
+        state = self.setup_state()
+        if state["blocked"]:
+            raise ValidationError(state["blocked"])
+        if state["revision"] != revision:
+            raise ValidationError("Model settings changed. Reload setup and check again.")
+
+    def save_local_setup(self, kind: str, name: str, revision: str) -> None:
+        if kind == "echo":
+            if name:
+                raise ValidationError("Echo does not take a model.")
+            settings = {"model.provider": "local.echo"}
+        else:
+            if name not in self.setup_options(kind, revision):
+                raise ValidationError("Model unavailable. Refresh the installed models.")
+            settings = {"model.provider": "local." + kind, "model.local.kind": kind,
+                        "model.local.model": name}
+        # No network calls under the SQLite write lock. Recheck after discovery.
+        with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            self._check_setup(revision)
+            self.conn.executemany(
+                "INSERT OR REPLACE INTO settings(key, value) VALUES (?, ?)", settings.items()
+            )
+            ledger.append_event(self.conn, "ui", "model.setup.changed",
+                                {"provider": settings["model.provider"], "model": name},
+                                taint="untrusted", commit=False)
+
+    def chat_preview(self) -> Dict[str, Any]:
+        """Describe chat destinations without contacting providers or reading keys."""
+        config = self.config()
+        _, chain, _ = self._chat_chain("chat", "normal", config)
+        destinations = []
+        for name, model in chain:
+            local = self._provider_is_local_for_config(name, config)
+            host = ""
+            if name in ("local.ollama", "local.llamacpp"):
+                host = _local_endpoint_host(config)
+                model = config["local"]["model"] or "auto"
+            elif name == "openai.compatible":
+                host = urllib.parse.urlsplit(config["base_url"]).hostname or ""
+            destinations.append({"provider": name, "model": model, "host": host, "local": local})
+        return {
+            "destinations": destinations,
+            "remote": any(not item["local"] for item in destinations),
+            "revision": self._chat_revision(config, chain),
+            "used": self.usage_today(),
+            "budget": config["daily_token_budget"],
+            "limit": min(8000, config["max_input_chars"]),
+            "context_limit": min(32000, config["max_input_chars"]),
+            "egress": config["egress"],
+        }
+
+    @staticmethod
+    def _chat_revision(config: Dict[str, Any], chain: list) -> str:
+        # Bind consent to the endpoints as well as the ranked provider list.
+        return sha256(canonical([chain, config["base_url"], config["local"],
+                                 config["egress"]]).encode()).hexdigest()
+
     def _record_route_selected(
         self,
         task: str,
@@ -1823,6 +1917,7 @@ class ModelGateway:
         sensitivity: str = "normal",
         response_format: Optional[Dict[str, Any]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
+        expected_revision: Optional[str] = None,
     ) -> ModelResponse:
         attributes: Dict[str, Any] = {}
         if run_id is not None:
@@ -1842,6 +1937,7 @@ class ModelGateway:
                 sensitivity=sensitivity,
                 response_format=response_format,
                 tools=tools,
+                expected_revision=expected_revision,
             )
             if span is not None:
                 span.set_attribute("model.provider", response.provider)
@@ -1862,6 +1958,7 @@ class ModelGateway:
         sensitivity: str = "normal",
         response_format: Optional[Dict[str, Any]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
+        expected_revision: Optional[str] = None,
     ) -> ModelResponse:
         normalized = _validate_messages(messages)
         config = self.config()
@@ -1880,6 +1977,8 @@ class ModelGateway:
         )
         explain_started = time.monotonic()
         task, chain, decision = self._chat_chain(task, sensitivity, config)
+        if expected_revision is not None and self._chat_revision(config, chain) != expected_revision:
+            raise ValidationError("The chat route changed. Review destinations and try again.")
         obs.incr(
             self.conn,
             "model.route.explain_ms",
@@ -1901,9 +2000,13 @@ class ModelGateway:
         attempts = max(1, int(config["retry_attempts"]))
         budget_checked = False
         for provider_name, model_name in chain:
+            cache_model = model_name
+            if provider_name in _LOCAL_RUNTIME_PROVIDERS:
+                cache_model = canonical([model_name, config["local"]["model"],
+                                         config["local"]["base_url"], config["local"]["kind"]])
             cache_key = _cache_key(
                 provider_name,
-                model_name,
+                cache_model,
                 normalized,
                 config["temperature"],
                 max_tokens,
@@ -1918,7 +2021,7 @@ class ModelGateway:
                         ok=True,
                         cached=True,
                         provider=provider_name,
-                        model=model_name or None,
+                        model=None if provider_name in _LOCAL_RUNTIME_PROVIDERS else model_name or None,
                     )
                     self._record_budget(cached, run_id, step_id)
                     obs.incr(self.conn, "model.cache_hits")
@@ -2007,7 +2110,7 @@ class ModelGateway:
                             ok=True,
                             cached=False,
                             provider=provider_name,
-                            model=model_name or None,
+                            model=None if provider_name in _LOCAL_RUNTIME_PROVIDERS else model_name or None,
                         )
                         self._record_budget(
                             response, run_id, step_id, provider=provider_name

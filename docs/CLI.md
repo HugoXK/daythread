@@ -527,7 +527,7 @@ For `llamacpp`, health probes `GET {base_url}/health` and treats only HTTP 200
 with `{"status": "ok"}` as reachable; a 503, another status or an unreachable
 endpoint reports `reachable=false, degraded=true` without raising. Discovery
 and chat use `{base_url}/v1/models` and the OpenAI-compatible
-`{base_url}/chat/completions` payload without `keep_alive`; `version` is empty
+`{base_url}/v1/chat/completions` payload without `keep_alive`; `version` is empty
 when the health body does not carry one. When `model.local.base_url` still
 holds the default `http://127.0.0.1:11434`, the `llamacpp` adapter uses
 llama.cpp server's default origin `http://127.0.0.1:8080`; any explicit
@@ -583,7 +583,7 @@ Before a real (non-cache-hit) `local.ollama` call the gateway ensures the row
 exists, probing once and storing it. It refuses with a provider error when
 `_estimate_tokens(json.dumps(normalized))` exceeds `context_length`, and requires
 `tool_calling` for tool-bearing messages. Probe and refusal run before
-`/chat/completions`; a refusal never falls back to `local.echo` or another
+`/v1/chat/completions`; a refusal never falls back to `local.echo` or another
 provider, and a cache hit is served without probing. A runtime without
 `/api/show` (HTTP 404) reports that error from `caps`; tool-bearing prompts are
 still refused there because tool support cannot be verified.

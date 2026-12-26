@@ -5,7 +5,7 @@ Scope: the server-rendered operator shell (`daythread/ui.py`). This is the sourc
 
 ## 1. Constraints
 
-- Server-rendered HTML; JavaScript is optional. Every mutation is a normal HTML form with a CSRF field and a 303 redirect.
+- Server-rendered HTML; JavaScript is optional. Every mutation uses a CSRF-protected HTML form. Stored changes redirect with 303. Ask returns the answer directly with a fresh single-use form.
 - Every inline `<style>` / `<script>` carries the per-response CSP nonce. No third-party CSS, fonts, images, or CDNs.
 - No `style="..."` attributes; the a11y suite greps for them.
 - Icons are inline SVG using `currentColor`; connector marks are local geometry, never remote images.
@@ -82,6 +82,77 @@ Density:
 4. Each right-column panel has a `panel-link` to its full page.
 
 Rules: one focus only. If the agent has nothing to suggest, show a calm empty state, not a fake suggestion.
+
+### Calendar (`/ui/calendar`)
+
+Choose a date to see events starting on that day. Timed entries use the
+server's local clock. All-day entries keep their recorded date. The header
+shows the offset at the start of the selected day.
+
+Enter a title and a same-day start and end, then select **Review event**.
+Nonexistent and ambiguous times during clock changes are rejected. Check
+the timestamps in Approvals before approving. **View calendar day** opens
+the saved event's day. Rejecting the proposal leaves the agenda unchanged.
+Under **Manage event**, change a local title or reschedule a timed event,
+then select **Review changes**. Use **Review cancellation** to remove a
+local event after approval. The runtime can undo a cancellation while the
+original ID is still available. Imported entries stay read-only. No
+invitations are sent and no external calendars are modified.
+
+The approval screen checks for overlaps with saved timed events that have
+an end time. Adjacent slots and the event being edited are excluded.
+This is a warning, not a reservation. Reload Approvals for a fresh check.
+Changes to the target since the form was loaded block the write, even
+when another change was approved while the proposal was pending.
+
+### Ask (`/ui/ask`)
+
+Open Ask to review the model chain, destination hosts and daily token usage.
+A fresh install uses `local.echo` for connectivity checks. To generate answers,
+open **Local model setup**. Start Ollama with an installed model on port
+11434, or llama.cpp with a loaded GGUF on port 8080. Both must listen on
+the Daythread server's loopback interface. For Docker, see the
+[optional llama.cpp service](../deploy/README.md#local-inference-with-docker).
+
+Choose the runtime, select **Check connection**, choose an installed model,
+then **Use this model**. Discovery only lists names. Send a question in Ask
+to check generation. Changes apply to the workspace default, including
+background jobs. The page lists up to 200 names and checks availability
+again on save. A changed route invalidates open conversation forms.
+**Switch to echo test** stops using the model without uninstalling it.
+
+Web setup leaves any custom routes, fallback providers and remote endpoints
+under server control. It cannot change URLs, download models, or store API keys.
+The default Ollama origin automatically maps to port 8080 for llama.cpp.
+A custom `model.local.base_url` overrides both defaults.
+
+Each follow-up includes the new message and up to eight preceding exchanges.
+Oldest pairs drop first to fit the smaller of the configured input limit and
+32,000 characters. The page carries the recent conversation in a hidden form
+field. The ticket binds that field and the provider chain to prevent mixing
+tabs or changing message roles. The server retains a digest for this check.
+Clear conversation consumes the ticket and starts a new form. This does
+not erase browser history or records kept by providers.
+
+Remote fallbacks require fresh consent on every turn, including recent
+messages. Tasks and saved memory are excluded. No tools are offered.
+Use **Make a task plan from this answer** to edit an answer into task titles.
+Reviewing creates a pending plan. Only approval can create the tasks. Answer text is HTML-escaped and the response cache is disabled.
+The server keeps at most 1,024 outstanding form tickets for 15 minutes.
+A duplicate submission, expired form or changed destination requires a fresh
+review. A remote route is blocked during an external freeze. A local-only
+chain remains usable unless all operations are frozen.
+
+### Correcting memory and reviewing task plans
+
+Open an active normal text fact from Memory and select **Edit fact**. A saved
+correction preserves the original evidence and records history. If another
+tab changes the fact, reload and compare before saving again.
+
+In Tasks choose **Plan several tasks**, enter one title per line and review
+the proposed steps. Approve to run the plan or reject to leave tasks unchanged.
+**View outcome** opens the run and ledger. In Commitments, proposals stay
+inactive until confirmed.
 
 ### Queue page (Inbox / Approvals / Commitments / Conflicts)
 

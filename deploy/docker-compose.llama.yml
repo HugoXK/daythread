@@ -1,0 +1,23 @@
+# Optional CPU inference. Combine with docker-compose.yml.
+services:
+  llama:
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:39d531ef01cf30b251ab62fcab590bd8476e8a47f03f371ac6b0830859759365
+    network_mode: service:api
+    depends_on:
+      api:
+        condition: service_started
+        restart: true
+    command: ["--host", "127.0.0.1", "--port", "8080", "-m", "/models/chat.gguf", "-a", "workspace-chat", "-c", "4096", "-np", "1"]
+    volumes:
+      - type: bind
+        source: ${DAYTHREAD_GGUF:?set the absolute path to a readable GGUF model}
+        target: /models/chat.gguf
+        read_only: true
+        bind:
+          create_host_path: false
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop: ["ALL"]
+    security_opt: ["no-new-privileges:true"]
+    restart: unless-stopped

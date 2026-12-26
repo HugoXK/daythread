@@ -7720,7 +7720,8 @@ def _relay(args: argparse.Namespace, home: Path) -> None:
         devices_file=devices_path,
     )
     print("daythread relay on {}".format(server.url))
-    print("token: {}".format(server.token))
+    if token is None and sys.stdout.isatty():
+        print("token: {}".format(server.token))
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -7909,7 +7910,7 @@ def _serve(args: argparse.Namespace, home: Path, db_path: Path) -> None:
     print(
         "daythread API on {}://{}:{}".format(server.scheme, args.host, server.port)
     )
-    print("token: {}".format(server.token))
+    print("Use dt serve --print-token to retrieve the bearer token locally.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

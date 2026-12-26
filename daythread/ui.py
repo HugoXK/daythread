@@ -36,6 +36,7 @@ from . import (
     runtime,
     scheduler,
     syncops,
+    tools,
     ui_charts,
     webhook,
 )
@@ -47,6 +48,8 @@ from .errors import LedgerCorruptError
 __all__ = [
     "approval_diff",
     "approvals_page",
+    "ask_page",
+    "calendar_page",
     "connections_page",
     "csrf_ok",
     "csrf_token",
@@ -162,6 +165,7 @@ def _fact_subject(fact: Dict[str, Any]) -> str:
 # 1.7px stroke and currentColor, so one definition serves the rail, buttons and
 # inline links. No sprite request, no third-party asset, no nonce problem.
 _ICON_PATHS = {
+    "agent": '<path d="M4 4h16v12H9l-5 4zM8 9h8M8 12h5"/>',
     "today": (
         '<circle cx="12" cy="12" r="3.6"/><path d="M12 2.5v2M12 19.5v2'
         'M4.6 4.6l1.4 1.4M18 18l1.4 1.4M2.5 12h2M19.5 12h2'
@@ -588,6 +592,7 @@ def _agenda(events: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         when = "All day" if all_day else (_clock_label(start) if start else "—")
         rows.append(
             {
+                "event_id": event.get("id"),
                 "sort": start.timestamp() if start else float("inf"),
                 "when": when,
                 "title": str(event.get("title") or "Untitled event"),
@@ -679,14 +684,21 @@ def palette_items(
     runs: Iterable[Dict[str, Any]] = (),
     facts: Iterable[Dict[str, Any]] = (),
     connectors: Iterable[Dict[str, Any]] = (),
+    tasks: Iterable[Dict[str, Any]] = (),
 ) -> List[Dict[str, str]]:
     items: List[Dict[str, str]] = []
+    for task in tasks:
+        items.append({
+            "kind": "task",
+            "label": task["title"],
+            "href": "/ui/tasks#task-{}".format(task["id"]),
+        })
     for run in runs:
         items.append(
             {
                 "kind": "run",
                 "label": "{} · {}".format(run.get("tool", "run"), run.get("state", "")),
-                "href": "/ui/approvals",
+                "href": "/ui/runs/{}".format(run["id"]),
             }
         )
     for fact in facts:
@@ -698,7 +710,7 @@ def palette_items(
                     fact.get("predicate", ""),
                     _compact(fact.get("object", "")),
                 ),
-                "href": "/ui#brief",
+                "href": "/ui/facts/{}".format(fact["id"]),
             }
         )
     for connector in connectors:
@@ -709,7 +721,7 @@ def palette_items(
                     connector.get("name") or connector.get("id") or "connector",
                     connector.get("status", ""),
                 ),
-                "href": "/ui#connectors",
+                "href": "/ui/connections#connector-{}".format(connector["id"]),
             }
         )
     return items
@@ -830,6 +842,16 @@ def _next_actions(
     return actions[:limit]
 
 
+def _events_for_day(conn, day: date) -> List[Dict[str, Any]]:
+    stamp = day.isoformat()
+    rows = conn.execute(
+        "SELECT * FROM calendar_events WHERE substr(start, 1, 10) = ?"
+        " OR date(start, 'localtime') = ? ORDER BY start, id",
+        (stamp, stamp),
+    )
+    return [event for event in map(dict, rows) if _event_day(event) == day]
+
+
 def today_view(conn) -> Dict[str, Any]:
     data = brief.morning_brief(conn)
     record = brief.compose(conn, "morning", data=data)
@@ -839,15 +861,7 @@ def today_view(conn) -> Dict[str, Any]:
     # The brief uses UTC days. The agenda's day is the local one, and the
     # all-day shapes stay on the date they were written (#576 review).
     today = datetime.now().astimezone().date()
-    candidates = [dict(row) for row in conn.execute(
-        "SELECT * FROM calendar_events"
-        " WHERE length(start) = 10"
-        "    OR start LIKE '%T00:00:00+00:00'"
-        "    OR start LIKE '%T00:00:00Z'"
-        "    OR date(start, 'localtime') = ?",
-        (today.isoformat(),),
-    )]
-    events = [row for row in candidates if _event_day(row) == today]
+    events = _events_for_day(conn, today)
     tasks = tasks_module.list_tasks(conn, limit=6)
     recent_runs = runtime.list_runs(conn, limit=6)
     recent_facts = memory.recent_facts(conn, limit=6)
@@ -898,6 +912,7 @@ def today_view(conn) -> Dict[str, Any]:
             runs=runtime.list_runs(conn, limit=20),
             facts=memory.recent_facts(conn, limit=20),
             connectors=connector_items,
+            tasks=tasks_module.list_tasks(conn, limit=500),
         ),
     }
 
@@ -1005,8 +1020,8 @@ header.top nav .nav-label:first-child{padding-top:0}
 .run-risk{justify-self:end;font-size:10px;text-transform:uppercase;letter-spacing:.06em}
 .run-go{color:var(--faint);text-align:right;transition:transform .15s,color .15s}
 .run-row:hover .run-go{color:var(--accent);transform:translateX(2px)}
-form.filters{display:flex;align-items:center;gap:10px;margin:16px 0 20px}
-form.filters label{font-size:12px;color:var(--muted)}
+form.filters{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:16px 0 20px}
+form.filters label{max-width:100%;font-size:12px;color:var(--muted)}
 summary{cursor:pointer;padding:6px 0;color:var(--muted);font-size:12px}
 summary:hover{color:var(--text)}
 code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#cfd4dd}
@@ -1198,6 +1213,10 @@ progress.budget::-moz-progress-bar{background:var(--accent);border-radius:999px}
 .task-create-panel,.task-group,.memory-group{margin-bottom:16px}
 .task-create{display:grid;grid-template-columns:minmax(0,1fr) 168px auto;gap:10px;align-items:end}
 .field{display:flex;flex-direction:column;gap:5px;min-width:0}
+.ask-form{display:grid;gap:14px;margin:18px 0}
+.ask-form button{justify-self:start}
+.ask-text,.ask-question{white-space:pre-wrap;overflow-wrap:anywhere;line-height:1.65}
+.field textarea{box-sizing:border-box;width:100%;resize:vertical;padding:12px;border:1px solid var(--border-strong);border-radius:10px;background:var(--input-bg);color:var(--text);font:inherit}
 .field>span{font-size:9.5px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
 .field input,.field select{width:100%}
 button.primary{background:linear-gradient(180deg,#aeb7ff,#8f99ff);border-color:#8f99ff;color:#0a0b10}
@@ -1216,6 +1235,7 @@ button.primary:hover{background:linear-gradient(180deg,#bcc4ff,#9aa3ff);border-c
 .task-row.is-done .task-check{background:var(--ok);border-color:var(--ok)}
 .task-row.is-done .task-check::after{border-color:var(--on-accent)}
 .task-body{display:flex;flex-direction:column;gap:1px;min-width:0;flex:1}
+.task-row:target,.connector-card:target{outline:2px solid var(--accent);scroll-margin-top:6rem}
 .task-title{font-size:13.5px;line-height:1.45;overflow-wrap:anywhere}
 .task-row.is-done .task-title{text-decoration:line-through;color:var(--faint)}
 .task-meta{font-size:10.5px;color:var(--faint);overflow-wrap:anywhere}
@@ -1992,8 +2012,10 @@ _NAV = (
         "Workspace",
         (
             ("Today", "/ui"),
+            ("Ask", "/ui/ask"),
             ("Inbox", "/ui/inbox"),
             ("Tasks", "/ui/tasks"),
+            ("Calendar", "/ui/calendar"),
             ("Runs", "/ui/runs"),
         ),
     ),
@@ -2025,8 +2047,10 @@ _NAV = (
 
 _NAV_ICONS = {
     "Today": "today",
+    "Ask": "agent",
     "Inbox": "inbox",
     "Tasks": "tasks",
+    "Calendar": "calendar",
     "Runs": "runs",
     "Approvals": "approvals",
     "Commitments": "commitments",
@@ -2085,7 +2109,7 @@ def _shell(
         '<span class="brand-mark">{logo}</span><span>Daythread</span></a><nav>{nav}</nav>'
         '{theme_switch}{install}'
         '<div class="rail-foot"><span class="pulse" aria-hidden="true"></span>'
-        "Local · loopback only</div></header>\n"
+        "Daythread · Workspace</div></header>\n"
         '<main id="main">\n{body}\n</main>\n'
         '<script type="application/json" id="dt-data" nonce="{nonce}">{payload}</script>\n'
         '<script nonce="{nonce}">{script}</script>\n</body>\n</html>\n'
@@ -2206,7 +2230,7 @@ _TODAY_JS = """
 
 _APPROVALS_JS = """
 (function () {
-  var rows = Array.prototype.slice.call(document.querySelectorAll('[data-run]'));
+  var rows = Array.prototype.slice.call(document.querySelectorAll('li[data-run]'));
   if (!rows.length) { return; }
   var index = 0;
   function select(next) {
@@ -2215,18 +2239,27 @@ _APPROVALS_JS = """
     rows[index].focus();
   }
   function decide(decision) {
+    if (index < 0) { return; }
     var form = rows[index].querySelector('form');
     form.querySelector('input[name="decision"]').value = decision;
     form.submit();
   }
   document.addEventListener('keydown', function (event) {
+    if (event.repeat || event.ctrlKey || event.metaKey || event.altKey) { return; }
     var key = event.key;
     if (key === 'j') { event.preventDefault(); select(index + 1); }
     else if (key === 'k') { event.preventDefault(); select(index - 1); }
     else if (key === 'a') { event.preventDefault(); decide('approve'); }
     else if (key === 'r') { event.preventDefault(); decide('reject'); }
   });
-  select(0);
+  var requested = document.getElementById(location.hash.slice(1));
+  var target = rows.indexOf(requested);
+  if (location.hash && target < 0) {
+    rows.forEach(function (row) { row.classList.remove('sel'); });
+    index = -1;
+  } else {
+    select(Math.max(0, target));
+  }
 })();
 """
 
@@ -2259,9 +2292,12 @@ def _controls_banner(conn) -> str:
             str(freeze["scope"]).capitalize(), controls.auto_freeze_label(trigger)
         )
         if last.get("freeze_id") == freeze.get("id") and last.get("observed"):
-            line += " ({} openings in {} s)".format(
-                last["observed"], last["window_seconds"]
+            unit = "failures" if trigger == "auth_failure" else "openings"
+            line += " ({} {} in {} s)".format(
+                last["observed"], unit, last["window_seconds"]
             )
+        if trigger == "auth_failure":
+            line += ". Check API credentials and proxy access logs before unfreezing"
         lines.append(line + ".")
     if not lines:
         return ""
@@ -2486,9 +2522,10 @@ def today_page(
         seen_facts.add(key)
         memory_rows.append(
             '<li class="memory-row">'
-            '<span class="memory-subject">{subject}</span>'
+            '<a class="memory-subject" href="/ui/facts/{id}">{subject}</a>'
             '<span class="memory-fact"><span class="memory-predicate">'
             "{predicate}</span> &middot; {value}</span></li>".format(
+                id=esc(fact["id"]),
                 subject=esc(fact.get("subject_id") or "memory"),
                 predicate=esc(fact.get("predicate") or "fact"),
                 value=esc(_compact(fact.get("object"), 72)),
@@ -2562,7 +2599,7 @@ def today_page(
         + _icon("calendar")
         + esc(i18n.translate("today.brief_badge", locale))
         + "</h2>"
-        '<span class="muted">{}</span></div>'
+        '<a class="panel-link" href="/ui/calendar">Calendar · {}</a></div>'
         '<ul class="agenda">{}</ul>'
         "{}"
         "</section>".format(
@@ -2589,8 +2626,8 @@ def today_page(
         '<a class="panel-link" href="/ui/facts">All facts</a></div>'
         '<ul class="memory-list">{}</ul></section>'.format(
             "".join(memory_rows)
-            or '<li class="empty">Nothing learned yet. <code>dt fact add</code> '
-            "teaches one fact the agent can cite.</li>"
+            or '<li class="empty">Nothing learned yet. '
+            '<a href="/ui/facts#new-fact">Add a fact</a></li>'
         ),
         '</div><div class="col col-side">',
         '<section class="panel" aria-labelledby="queue">'
@@ -2656,7 +2693,7 @@ def today_page(
         _embed_banner(None) if embed_token is None else "",
         '<dialog id="palette" aria-label="Command palette">'
         '<button id="close-search" type="button" aria-label="Close search">×</button>'
-        '<input id="palette-q" type="search" placeholder="Search runs, facts, connectors" '
+        '<input id="palette-q" type="search" placeholder="Search open tasks, recent runs and facts, connectors" '
         'aria-label="Search" role="combobox" aria-expanded="true" aria-controls="palette-results" '
         'autocomplete="off"><ul id="palette-results" role="listbox"></ul></dialog>',
     ]
@@ -3131,7 +3168,7 @@ def _task_row(
             ),
         )
     return (
-        '<li class="task-row{finished}" data-task="{id}">'
+        '<li class="task-row{finished}" id="task-{id}" data-task="{id}">'
         '<form class="task-toggle" method="post" action="/ui/tasks/{id}">'
         "{csrf}{next_field}"
         '<input type="hidden" name="action" value="{action}">'
@@ -3169,6 +3206,84 @@ def _task_bucket(task: Dict[str, Any], today: date) -> str:
     return "upcoming"
 
 
+def _calendar_actions(event: Dict[str, Any], csrf: str) -> str:
+    if event["connector"] is not None or event["external_id"] is not None:
+        return '<small>Imported · read only</small>'
+    hidden = (
+        _csrf_field(csrf)
+        + '<input type="hidden" name="submission" value="{}">'.format(secrets.token_hex(16))
+        + '<input type="hidden" name="id" value="{}">'.format(esc(event["id"]))
+        + '<input type="hidden" name="expected" value="{}">'.format(tools.calendar_revision(event))
+    )
+    start, end = _parse_moment(event["start"]), _parse_moment(event["end"])
+    edit = ""
+    if (start and end and not _all_day_event(event) and start.date() == end.date()
+            and not any((start.second, start.microsecond, end.second, end.microsecond))):
+        edit = (
+            '<form method="post" action="/ui/calendar" class="filters">{}'
+            '<input type="hidden" name="action" value="move">'
+            '<label>Title <input name="title" maxlength="120" required value="{}"></label>'
+            '<label>Day <input type="date" name="day" required value="{}"></label>'
+            '<label>Start <input type="time" name="start" required value="{}"></label>'
+            '<label>End <input type="time" name="end" required value="{}"></label>'
+            '<button type="submit">Review changes</button></form>'
+        ).format(hidden, esc(event["title"]), start.date().isoformat(), start.strftime("%H:%M"), end.strftime("%H:%M"))
+    return (
+        '<details class="event-actions"><summary>Manage event</summary>{}'
+        '<form method="post" action="/ui/calendar">{}'
+        '<input type="hidden" name="action" value="cancel">'
+        '<button type="submit">Review cancellation</button></form></details>'
+    ).format(edit, hidden)
+
+
+def calendar_page(conn, csrf: str, page_nonce: str, day: date) -> str:
+    stamp = day.isoformat()
+    zone = datetime.combine(day, datetime.min.time()).astimezone().strftime("%Z (UTC%z)")
+    events = _events_for_day(conn, day)
+    by_id = {event["id"]: event for event in events}
+    agenda = _agenda(events)
+    rows = "".join(
+        '<li class="agenda-row"><span class="agenda-time">{}</span>'
+        '<span class="agenda-rail" aria-hidden="true"><span class="agenda-dot"></span></span>'
+        '<div class="agenda-body"><span class="agenda-title">{}</span>'
+        '<span class="agenda-meta">{}</span>{}</div></li>'.format(
+            esc(row["when"]), esc(row["title"]), esc(row["meta"]),
+            _calendar_actions(by_id[row["event_id"]], csrf),
+        ) for row in agenda
+    )
+    links = []
+    for delta, label in ((-1, "Previous day"), (0, "Today"), (1, "Next day")):
+        target = day + timedelta(days=delta) if delta else date.today()
+        if 1900 <= target.year <= 9998:
+            links.append('<a href="/ui/calendar?day={}">{}</a>'.format(target.isoformat(), label))
+    body = [
+        '<header class="page-head"><div><p class="eyebrow">Workspace</p>'
+        '<h1>Calendar</h1><p class="muted">Server time at the start of this day · {}</p>'
+        '</div><a class="head-link" href="/ui/connections">Calendar sources</a></header>'.format(esc(zone)),
+        _controls_banner(conn),
+        '<form class="filters" action="/ui/calendar" method="get">'
+        '<label>Date <input type="date" name="day" required value="{}"></label>'
+        '<button type="submit">Go</button>{}</form>'.format(stamp, " ".join(links)),
+        '<section class="panel"><div class="panel-head"><h2>{}</h2><span>{}</span></div>'
+        '<ul class="agenda">{}</ul></section>'.format(
+            stamp, _count(len(agenda), "event"), rows or '<li class="muted">No events starting this day.</li>',
+        ),
+        '<section class="panel"><h2>New local event</h2>'
+        '<form method="post" action="/ui/calendar" class="filters">{}'
+        '<input type="hidden" name="submission" value="{}">'
+        '<label>Title <input name="title" maxlength="120" required></label>'
+        '<label>Day <input type="date" name="day" value="{}" required></label>'
+        '<label>Start <input type="time" name="start" required></label>'
+        '<label>End <input type="time" name="end" required></label>'
+        '<button class="primary" type="submit">Review event</button></form>'
+        '<p class="muted">Use server time and finish on the same day. Approval adds the event '
+        'to this workspace only. No invitations are sent.</p></section>'.format(
+            _csrf_field(csrf), secrets.token_hex(16), stamp,
+        ),
+    ]
+    return _shell("Calendar", page_nonce, "".join(body), {}, "")
+
+
 def _task_form(csrf: str, next_url: str) -> str:
     return (
         '<section class="panel task-create-panel" aria-labelledby="new-task">'
@@ -3184,6 +3299,24 @@ def _task_form(csrf: str, next_url: str) -> str:
         '<button class="primary" type="submit">Add task</button>'
         "</form></section>"
     ).format(csrf=_csrf_field(csrf), next_field=_next_field(next_url))
+
+
+def _task_plan_form(csrf: str, draft: Optional[str] = None) -> str:
+    return (
+        '<details class="panel task-create-panel" id="task-plan">'
+        '<summary>{summary}</summary>'
+        '<form class="filters" method="post" action="/ui/task-plans">{csrf}'
+        '<input type="hidden" name="submission" value="{submission}">'
+        '<label class="field">One task per line (up to 10, 120 characters each)'
+        '<textarea name="titles" rows="5" maxlength="1210" required>{text}</textarea></label>'
+        '<button type="submit">Review plan</button></form>'
+        '<p class="muted">Edit the draft before review. Only approved plans create local tasks.</p>'
+        '</details>'
+    ).format(
+        csrf=_csrf_field(csrf), submission=secrets.token_hex(16),
+        summary="Make a task plan from this answer" if draft is not None else "Plan several tasks",
+        text=esc(draft or ""),
+    )
 
 
 def tasks_page(
@@ -3268,6 +3401,7 @@ def tasks_page(
              ("Other open", counts["open"] - counts["today"] - counts["overdue"], "stone")],
         ),
         _task_form(csrf, "/ui/tasks"),
+        _task_plan_form(csrf),
         empty,
         "".join(sections)
         or '<p class="muted">Nothing open. Add a task above.</p>',
@@ -3593,8 +3727,25 @@ def facts_page(
             esc(query)
         )
         if query
-        else "No facts yet. Add one with <code>dt fact add</code>; it will "
-        "appear here with its source and confidence."
+        else "No facts yet. Save a fact above to get started."
+    )
+    create = (
+        '<section class="panel" aria-labelledby="new-fact">'
+        '<div class="panel-head"><h2 id="new-fact">Add a fact</h2></div>'
+        '<form class="filters" method="post" action="/ui/facts">{csrf}'
+        '<label>Type <select name="subject_type">{options}</select></label>'
+        '<label>Subject <input name="subject_id" value="self" required maxlength="120"></label>'
+        '<label>Property <input name="predicate" placeholder="timezone" required maxlength="120"></label>'
+        '<label>Value <input name="value" placeholder="Asia/Shanghai" required maxlength="2000"></label>'
+        '<button type="submit">Save fact</button></form>'
+        '<p class="muted">Visible to anyone with workspace access. Keep secrets and health data out.</p>'
+        '</section>'
+    ).format(
+        csrf=_csrf_field(csrf),
+        options="".join(
+            '<option value="{0}">{0}</option>'.format(esc(kind))
+            for kind in memory.SUBJECT_TYPES
+        ),
     )
     body = [
         '<header class="page-head"><div><p class="eyebrow">Knowledge</p>'
@@ -3602,6 +3753,7 @@ def facts_page(
         '<p class="muted">{}</p></div></header>'.format(context),
         _controls_banner(conn),
         _embed_banner(embed_token),
+        create,
         search,
         '<p class="queue-summary">{}</p>'.format(
             "{} across {} subject{}".format(
@@ -3626,6 +3778,156 @@ def facts_page(
     )
 
 
+def model_setup_page(conn, csrf, page_nonce, state, kind, options, error):
+    hidden = _csrf_field(csrf) + '<input type="hidden" name="revision" value="{}">'.format(esc(state["revision"]))
+    current = state["provider"]
+    if current in ("local.ollama", "local.llamacpp"):
+        current += " · " + (state["model"] or "auto")
+    parts = [
+        '<header class="page-head"><div><p class="eyebrow">Ask</p><h1>Local model setup</h1>'
+        '<p>Current provider · {}</p></div><a href="/ui/ask">Back to Ask</a></header>'.format(esc(current)),
+        _controls_banner(conn),
+    ]
+    if error or state["blocked"]:
+        parts.append('<p class="panel" role="alert">{}</p>'.format(esc(error or state["blocked"])))
+    if not state["blocked"]:
+        parts.append(
+            '<section class="panel"><h2>Find installed models</h2>'
+            '<p>Start Ollama or llama-server on the Daythread server. In Docker, the runtime must '
+            'share its network namespace. Discovery reads model names only.</p>'
+            '<form method="post" action="/ui/ask/setup" class="filters">{}'
+            '<input type="hidden" name="action" value="discover">'
+            '<label>Runtime <select name="kind"><option value="ollama">Ollama</option>'
+            '<option value="llamacpp"{}>llama.cpp</option></select></label>'
+            '<button type="submit">Check connection</button></form></section>'.format(
+                hidden, " selected" if kind == "llamacpp" else "",
+            )
+        )
+        if options:
+            choices = "".join('<option value="{}"{}>{}</option>'.format(
+                esc(name), " selected" if state["model"] == name else "", esc(name)
+            ) for name in options)
+            parts.append(
+                '<section class="panel"><h2>Connection verified</h2>'
+                '<p>Saving changes the default model for this workspace, including background jobs. '
+                'Open Ask to test a generated answer.</p>'
+                '<form method="post" action="/ui/ask/setup" class="filters">{}'
+                '<input type="hidden" name="action" value="save">'
+                '<input type="hidden" name="kind" value="{}">'
+                '<label>Installed model <select name="model" required>{}</select></label>'
+                '<button class="primary" type="submit">Use this model</button></form></section>'.format(
+                    hidden, esc(kind), choices,
+                )
+            )
+        elif options == []:
+            parts.append('<p class="panel" role="status">No models available. Install a model on the server '
+                         'and check the connection again.</p>')
+        if state["provider"] != "local.echo":
+            parts.append(
+                '<section class="panel"><h2>Echo test</h2><p>Switch the workspace back to repeating '
+                'input without inference. Your local model stays installed.</p>'
+                '<form method="post" action="/ui/ask/setup">{}'
+                '<input type="hidden" name="action" value="save">'
+                '<input type="hidden" name="kind" value="echo">'
+                '<button type="submit">Switch to echo test</button></form></section>'.format(hidden)
+            )
+    return _shell("Local model setup", page_nonce, "".join(parts), {}, "")
+
+
+def ask_page(
+    conn, csrf: str, page_nonce: str, preview: Dict[str, Any], ticket: str,
+    prompt: str = "", reply: Optional[Dict[str, Any]] = None, error: str = "",
+    *, history: List[Dict[str, str]], encoded: str, trimmed: bool,
+) -> str:
+    routes = preview["destinations"]
+    echo = all(item["provider"] == "local.echo" for item in routes)
+    parts = [
+        '<header class="page-head"><div><p class="eyebrow">Workspace</p><h1>Ask</h1>'
+        '<p class="muted">Follow-ups include up to 8 recent exchanges in this tab. '
+        'Tasks and saved memory stay out of the conversation. '
+        'Leaving the page starts a new chat.</p></div></header>',
+        _controls_banner(conn),
+    ]
+    if error:
+        parts.append('<p class="card" role="alert">{}</p>'.format(esc(error)))
+    if trimmed and reply is not None:
+        message = ("Older exchanges were dropped to fit the context limit." if history else
+                   "This exchange is too long to keep. Your next message starts a new chat.")
+        parts.append('<p role="status" class="muted">{}</p>'.format(message))
+    previous = history[:-2] if reply is not None else history
+    if previous:
+        rows = "".join(
+            '<p><strong>{}</strong></p><p class="ask-text">{}</p>'.format(
+                "You" if entry["role"] == "user" else "Assistant", esc(entry["content"]),
+            )
+            for entry in previous
+        )
+        parts.append(
+            '<details class="panel"><summary>Earlier messages ({})</summary>{}</details>'.format(
+                len(previous), rows,
+            )
+        )
+    if reply is not None:
+        if history:
+            parts.append('<p class="ask-question"><strong>You</strong> {}</p>'.format(
+                esc(history[-2]["content"]),
+            ))
+        parts.append(
+            '<section class="panel" aria-labelledby="answer"><h2 id="answer">{}</h2>'
+            '<p class="ask-text">{}</p><p class="muted">{} · {} · {} input tokens · '
+            '{} output tokens{}</p></section>'.format(
+                "Echo test result" if reply["provider"] == "local.echo" else "Answer",
+                esc(reply["text"]), esc(reply["provider"]), esc(reply["model"]),
+                int(reply["prompt_tokens"]), int(reply["completion_tokens"]),
+                " · degraded route" if reply["degraded"] else "",
+            )
+        )
+        if reply["provider"] != "local.echo":
+            parts.append(_task_plan_form(csrf, reply["text"]))
+    parts.append('<section class="panel"><h2>Model routing</h2><ol>')
+    for item in routes:
+        parts.append('<li>{} · {} · {}{}</li>'.format(
+            esc(item["provider"]), esc(item["model"]),
+            "local" if item["local"] else "remote",
+            " · " + esc(item["host"]) if item["host"] else "",
+        ))
+    parts.append('</ol><p class="muted">{} tokens used today (UTC) · daily limit {} · {}</p>'.format(
+        int(preview["used"]), int(preview["budget"]) or "unlimited", esc(preview["egress"]),
+    ))
+    parts.append('<p><a class="head-link" href="/ui/ask/setup">Local model setup</a></p>')
+    if echo:
+        parts.append(
+            '<p>This workspace uses an echo test. It repeats your text. '
+            'For generated answers, configure a running model on the server.</p>'
+            '<details><summary>Set up a local Ollama model</summary>'
+            '<p>Install a model in Ollama on the same host. Replace MODEL with its installed name.</p>'
+            '<pre>dt config set model.local.model MODEL\ndt config set model.provider local.ollama</pre>'
+            '<a href="/ui/ask">Reload configuration</a></details>'
+        )
+    consent = (
+        '<label><input type="checkbox" name="remote" value="yes" required> '
+        'I agree to send this message and the recent conversation to the listed remote providers, including fallbacks. '
+        'Usage charges may apply.</label>' if preview["remote"] else ""
+    )
+    parts.append(
+        '<form class="ask-form" action="/ui/ask" method="post">{}'
+        '<input type="hidden" name="ticket" value="{}">'
+        '<input type="hidden" name="history" value="{}">'
+        '<label class="field">{}<textarea rows="5" name="prompt" required autocomplete="off" '
+        'maxlength="{}">{}</textarea></label>{}'
+        '<div><button class="primary" type="submit"{}>{}</button> '
+        '<button type="submit" name="action" value="clear" formnovalidate>Clear conversation</button>'
+        '</div></form><p class="muted">The form expires after 15 minutes. '
+        'Keep sensitive information out of prompts.</p></section>'.format(
+            _csrf_field(csrf), esc(ticket), esc(encoded), "Follow-up" if history else "Message",
+            int(preview["limit"]), esc(prompt),
+            consent, " disabled" if preview["paused"] else "",
+            "Requests paused" if preview["paused"] else ("Test echo" if echo else "Send question"),
+        )
+    )
+    return _shell("Ask", page_nonce, "".join(parts), {}, "")
+
+
 def _safe_http_url(value: Any) -> str:
     """Only absolute http(s) links become anchors; everything else is text."""
     text = str(value or "").strip()
@@ -3633,6 +3935,35 @@ def _safe_http_url(value: Any) -> str:
     if lower.startswith("http://") or lower.startswith("https://"):
         return text
     return ""
+
+
+def editable_text_fact(fact: Dict[str, Any]) -> bool:
+    return (
+        fact.get("sensitivity") == "normal"
+        and isinstance(fact.get("object"), str)
+        and not any(fact.get(key) for key in ("deleted_at", "archived_at", "superseded_by"))
+    )
+
+
+def _fact_editor(fact: Dict[str, Any], csrf: str) -> str:
+    if not editable_text_fact(fact):
+        return ""
+    return (
+        '<details class="panel"><summary>Edit fact</summary>'
+        '<form class="filters" method="post" action="/ui/facts/{id}">{csrf}'
+        '<input type="hidden" name="action" value="edit">'
+        '<input type="hidden" name="revision" value="{revision}">'
+        '<label class="field">Property<input name="predicate" required '
+        'maxlength="120" value="{predicate}"></label>'
+        '<label class="field">Value<textarea name="value" rows="4" required '
+        'maxlength="2000">{value}</textarea></label>'
+        '<button type="submit">Save changes</button></form>'
+        '<p class="muted">Saving records a correction. Original evidence stays attached.</p>'
+        '</details>'
+    ).format(
+        id=esc(fact["id"]), csrf=_csrf_field(csrf), revision=memory.fact_revision(fact),
+        predicate=esc(fact["predicate"]), value=esc(fact["object"]),
+    )
 
 
 def fact_detail_page(
@@ -3644,7 +3975,7 @@ def fact_detail_page(
 ) -> str:
     """Why one fact is believed: sources, taint, and the path behind it.
 
-    Read-only. ``secret`` and ``health`` facts fail closed here: the web shell
+    ``secret`` and ``health`` facts fail closed here: the web shell
     has no sensitivity-unlock flow, so their value and every evidence snippet
     are replaced before rendering. ``dt fact why`` on the local console remains
     the audited way to inspect a restricted fact.
@@ -3854,9 +4185,10 @@ def fact_detail_page(
             badges="".join(badges),
             actions=_fact_actions(fact, csrf),
         ),
+        _fact_editor(fact, csrf),
         evidence_section,
         extraction_section,
-        '<p class="muted">Read-only. This page uses the same '
+        '<p class="muted">This page uses the same '
         "<code>evidence.explain</code> path as <code>dt fact why</code>; "
         "restricted facts stay on the local console.</p>",
     ]
@@ -4055,7 +4387,7 @@ def _connector_card(
     )
     recent_html = _connector_recent(list(recent or []))
     return (
-        '<li class="connector-card{extra}" data-connector="{id}">'
+        '<li class="connector-card{extra}" id="connector-{id}" data-connector="{id}">'
         '<div class="connector-head"><div class="connector-ident">{mark}'
         "<div><h3>{name}</h3>"
         '<p class="connector-sub">{provider} · {auth}</p></div></div>'
@@ -4910,7 +5242,7 @@ def system_page(
         '<section class="panel" data-system-health="{state}" '
         'aria-labelledby="system-health-h">'
         '<div class="panel-head"><h2 id="system-health-h">Health</h2>'
-        '<span class="muted">loopback only</span></div>'
+        '<span class="muted">Server status</span></div>'
         '<p class="health-summary">{tone_badge}'
         '<span class="health-label">{label}</span></p>{reasons}'
         "<p class=\"muted\">Built from scheduler runs, webhook expiry, circuit "
@@ -5235,6 +5567,17 @@ def commitments_page(
         'Inbox <span aria-hidden="true">→</span></a></div></header>',
         _controls_banner(conn),
         _embed_banner(embed_token),
+        '<section class="panel" aria-labelledby="new-commitment">'
+        '<h2 id="new-commitment">Propose a commitment</h2>'
+        '<form class="filters" method="post" action="/ui/commitments">{csrf}'
+        '<label>Direction <select name="direction"><option value="outbound">I owe</option>'
+        '<option value="inbound">I expect</option></select></label>'
+        '<label>Description <input name="description" required maxlength="500"></label>'
+        '<label>With <input name="counterparty" maxlength="120"></label>'
+        '<label>Due <input type="date" name="due"></label>'
+        '<button type="submit">Propose</button></form></section>'.format(
+            csrf=_csrf_field(csrf),
+        ),
         "".join(sections)
         or '<section class="commitment-section">'
         '<ul class="plain" data-commitments>'
@@ -5250,6 +5593,27 @@ def commitments_page(
         embed_token=embed_token,
     )
 
+
+
+def _calendar_warning(conn, run: Dict[str, Any]) -> str:
+    """Advisory only. Recompute on each review and disclose no other titles."""
+    for step in (run.get("plan") or {}).get("steps", []):
+        if step.get("tool") not in ("calendar.add", "calendar.move"):
+            continue
+        args = step.get("args") or {}
+        start, end = args.get("start"), args.get("end")
+        if not isinstance(start, str) or not isinstance(end, str):
+            continue
+        exclude = str(args.get("id", "")) if step["tool"] == "calendar.move" else ""
+        rows = conn.execute(
+            "SELECT start, end FROM calendar_events WHERE id <> ?"
+            " AND julianday(start) < julianday(?) AND julianday(end) > julianday(?)"
+            " AND julianday(start) < julianday(end)", (exclude, end, start),
+        )
+        if any(not _all_day_event(dict(row)) for row in rows):
+            return ('<p role="status"><strong>Schedule conflict</strong> · '
+                    'Overlaps another timed event. Approve to keep both.</p>')
+    return ""
 
 
 def approvals_page(
@@ -5291,7 +5655,7 @@ def approvals_page(
                 ),
             )
         rows.append(
-            '<li class="row{selected}" data-run="{run_id}" tabindex="-1" aria-label="{label}">'
+            '<li class="row{selected}" id="review-{run_id}" data-run="{run_id}" tabindex="-1" aria-label="{label}">'
             '<p class="card-meta">'
             '<span class="badge {rcls}">{risk}</span>'
             "<time>{created}</time></p>"
@@ -5313,7 +5677,7 @@ def approvals_page(
                 created=esc(_short_time(run.get("created_at", ""))),
                 intent=esc(run.get("intent", run.get("tool", "run"))),
                 icon=_icon("approvals"),
-                finding_note=finding_note,
+                finding_note=finding_note + _calendar_warning(conn, run),
                 diff=esc(diff),
                 csrf=esc(csrf),
             )
@@ -5323,7 +5687,7 @@ def approvals_page(
         decision = (
             '<p class="card" role="status" aria-live="polite" aria-atomic="true" '
             'tabindex="-1" autofocus data-decision="{outcome}" data-run="{run}">'
-            "{verb} run <code>{run}</code>. {next}</p>"
+            '{verb} run <code>{run}</code>. <a href="/ui/runs/{run}">View outcome</a> {next}</p>'
         ).format(
             outcome=esc(decided),
             run=esc(decided_run),
@@ -5334,6 +5698,21 @@ def approvals_page(
                 else "Nothing is pending now."
             ),
         )
+        if decided == "approve":
+            saved = conn.execute("SELECT plan, state FROM runs WHERE id = ?", (decided_run,)).fetchone()
+            steps = json.loads(saved["plan"]).get("steps", []) if saved and saved["plan"] else []
+            day = None
+            if len(steps) == 1 and steps[0].get("tool") in ("calendar.add", "calendar.move", "calendar.cancel"):
+                args = steps[0].get("args", {})
+                if saved["state"] == "completed":
+                    day = _event_day({"start": args.get("start") or args.get("previous_start"),
+                                      "end": args.get("end") or args.get("previous_end")})
+                else:
+                    decision += '<p>Calendar change did not complete. Check the run before trying again.</p>'
+            if day:
+                decision += '<a class="head-link" href="/ui/calendar?day={}">View calendar day</a>'.format(
+                    day.isoformat()
+                )
     body = [
         '<header class="page-head"><div><p class="eyebrow">Review queue</p>'
         "<h1>Approvals</h1>"

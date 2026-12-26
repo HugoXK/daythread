@@ -19,8 +19,11 @@ from daythread.server import ApiServer
 
 PAGES = (
     "/ui",
+    "/ui/ask",
+    "/ui/calendar",
     "/ui/inbox",
     "/ui/tasks",
+    "/ui/runs",
     "/ui/approvals",
     "/ui/proactivity",
     "/ui/commitments",
@@ -97,7 +100,7 @@ class A11yTest(unittest.TestCase):
         return re.search(r'<style nonce="[^"]*">(.*?)</style>', body, re.S).group(1)
 
     def test_landmarks_and_skip_link(self):
-        for path in PAGES:
+        for path in (*PAGES, "/ui/ask/setup"):
             status, _, body = self.get(path)
             self.assertEqual(status, 200, path)
             self.assertEqual(body.count('<header class="top">'), 1, path)
@@ -126,7 +129,7 @@ class A11yTest(unittest.TestCase):
         # The CSP allows only nonce-bearing <style> blocks, so an inline
         # ``style`` attribute is silently dropped by the browser. Meters use
         # <progress> instead; this keeps the rule from regressing.
-        for path in PAGES:
+        for path in (*PAGES, "/ui/ask/setup"):
             status, _, body = self.get(path)
             self.assertEqual(status, 200, path)
             self.assertNotIn(' style="', body, path)
@@ -185,9 +188,10 @@ class A11yTest(unittest.TestCase):
         for href, inner in links:
             if "nav-icon" in inner:
                 self.assertIn("aria-hidden=\"true\"", inner, href)
+        self.assertCountEqual([href for href, inner in links if "nav-icon" in inner], PAGES)
         # Every rail entry draws its own icon; nothing is fetched from a CDN.
         self.assertEqual(
-            len(re.findall(r'class="icon nav-icon"', body)), 12,
+            len(re.findall(r'class="icon nav-icon"', body)), len(PAGES),
             "expected one inline icon per navigation entry",
         )
         self.assertNotIn("<img", body)
