@@ -93,8 +93,17 @@ Enter a title and a same-day start and end, then select **Review event**.
 Nonexistent and ambiguous times during clock changes are rejected. Check
 the timestamps in Approvals before approving. **View calendar day** opens
 the saved event's day. Rejecting the proposal leaves the agenda unchanged.
-This adds a local event only. It does not send invitations or update external
-calendar services.
+Under **Manage event**, change a local title or reschedule a timed event,
+then select **Review changes**. Use **Review cancellation** to remove a
+local event after approval. The runtime can undo a cancellation while the
+original ID is still available. Imported entries stay read-only. No
+invitations are sent and no external calendars are modified.
+
+The approval screen checks for overlaps with saved timed events that have
+an end time. Adjacent slots and the event being edited are excluded.
+This is a warning, not a reservation. Reload Approvals for a fresh check.
+Changes to the target since the form was loaded block the write, even
+when another change was approved while the proposal was pending.
 
 ### Ask (`/ui/ask`)
 

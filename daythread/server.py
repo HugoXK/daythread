@@ -55,6 +55,7 @@ from . import (
     syncops,
     tasks,
     timers,
+    tools,
     ui,
     webhook,
 )
@@ -2319,18 +2320,33 @@ def _make_handler(
                 if not re.fullmatch("[0-9a-f]{32}", key):
                     raise ValueError("Reload the form and submit again.")
                 if path == "/ui/calendar":
-                    title = " ".join(field("title").split())
-                    if not 1 <= len(title) <= 120:
-                        raise ValueError("Enter a title of up to 120 characters.")
-                    day = _calendar_day(field("day"))
-                    start = _calendar_time(day, field("start"))
-                    end = _calendar_time(day, field("end"))
-                    if end <= start:
-                        raise ValueError("Choose an end time later on the same day.")
-                    args = {"title": title, "start": start.isoformat(), "end": end.isoformat()}
-                    steps = [{"id": "s1", "tool": "calendar.add", "args": args}]
-                    intent = "Add local event on {}".format(day.isoformat())
-                    namespace = "calendar"
+                    action = field("action") or "add"
+                    if action not in ("add", "move", "cancel") or (action == "add" and field("id")):
+                        raise ValueError("Invalid calendar action.")
+                    args: Dict[str, Any] = {}
+                    if action != "add":
+                        row = tools.local_event(conn, field("id"), field("expected"))
+                        args.update(id=row["id"], expected=field("expected"), previous_title=row["title"],
+                                    previous_start=row["start"], previous_end=row["end"])
+                        intent = "{} local event at {}".format(
+                            "Cancel" if action == "cancel" else "Update", row["start"],
+                        )
+                    if action != "cancel":
+                        title = " ".join(field("title").split())
+                        if not 1 <= len(title) <= 120:
+                            raise ValueError("Enter a title of up to 120 characters.")
+                        day = _calendar_day(field("day"))
+                        start = _calendar_time(day, field("start"))
+                        end = _calendar_time(day, field("end"))
+                        if end <= start:
+                            raise ValueError("Choose an end time later on the same day.")
+                        args.update(title=title, start=start.isoformat(), end=end.isoformat())
+                        if action == "add":
+                            intent = "Add local event on {}".format(day.isoformat())
+                        elif all(args[k] == args["previous_" + k] for k in ("title", "start", "end")):
+                            raise ValueError("Change the title or time before reviewing.")
+                    steps = [{"id": "s1", "tool": "calendar." + action, "args": args}]
+                    namespace = "calendar" if action == "add" else "calendar-" + action
                     content = json.dumps(args, sort_keys=True)
                 else:
                     titles = [" ".join(line.split()) for line in field("titles").splitlines()

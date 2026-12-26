@@ -293,6 +293,7 @@ def calendar_add(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
         """,
         (event_id, title, start, args.get("end"), ctx.run_id, utc_now()),
     )
+    revision = calendar_revision(local_event(ctx.conn, event_id, None)) if cursor.rowcount else None
     ctx.conn.commit()
     if cursor.rowcount == 0:
         return ToolResult(
@@ -303,9 +304,40 @@ def calendar_add(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
         )
     return ToolResult(
         summary="added calendar event: {} at {}".format(title, start),
-        undo={"kind": "row.delete", "table": "calendar_events", "id": event_id},
+        undo={"kind": "row.delete", "table": "calendar_events", "id": event_id, "expected": revision},
         data={"event_id": event_id},
     )
+
+
+def calendar_revision(event: Dict[str, Any]) -> str:
+    return hashlib.sha256(canonical(dict(event)).encode()).hexdigest()
+
+
+def local_event(conn, event_id: str, expected: Optional[str]) -> Dict[str, Any]:
+    row = conn.execute(
+        "SELECT * FROM calendar_events WHERE id = ? AND connector IS NULL AND external_id IS NULL",
+        (event_id,),
+    ).fetchone()
+    if row is None or (expected is not None and expected != calendar_revision(dict(row))):
+        raise ValueError("Local event unavailable or changed. Reload Calendar and review again.")
+    return dict(row)
+
+
+# Compare again inside the write statement, even if another connection
+# changed the row after local_event read it.
+_EVENT_MATCH = (
+    " WHERE id = :id AND connector IS NULL AND external_id IS NULL"
+    " AND start = :start AND end IS :end AND title = :title"
+    " AND source_run IS :source_run AND created_at = :created_at"
+)
+
+
+def _write_event(conn, sql, params):
+    cursor = conn.execute(sql + _EVENT_MATCH, params)
+    if cursor.rowcount != 1:
+        conn.rollback()
+        raise ValueError("Event changed. Reload Calendar and review again.")
+    conn.commit()
 
 
 def calendar_move(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
@@ -313,26 +345,30 @@ def calendar_move(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
     start = str(args.get("start", "")).strip()
     if not event_id or not start:
         raise ValueError("id and start are required")
-    row = ctx.conn.execute(
-        "SELECT * FROM calendar_events WHERE id = ?", (event_id,)
-    ).fetchone()
-    if row is None:
-        raise KeyError("calendar event not found: {}".format(event_id))
-    previous = {"start": row["start"], "end": row["end"]}
-    ctx.conn.execute(
-        "UPDATE calendar_events SET start = ?, end = ? WHERE id = ?",
-        (start, args.get("end", row["end"]), event_id),
-    )
-    ctx.conn.commit()
+    row = local_event(ctx.conn, event_id, args.get("expected"))
+    title = str(args.get("title", row["title"])).strip()
+    if not title:
+        raise ValueError("title is required")
+    changes = {"start": start, "end": args.get("end", row["end"]), "title": title}
+    _write_event(ctx.conn, "UPDATE calendar_events SET start=:new_start, end=:new_end, title=:new_title",
+                 {**row, **{"new_" + k: v for k, v in changes.items()}})
     return ToolResult(
-        summary="moved event {} to {}".format(event_id[:8], start),
-        undo={
-            "kind": "row.update",
-            "table": "calendar_events",
-            "id": event_id,
-            "fields": previous,
-        },
+        summary="updated event {} at {}".format(event_id[:8], start),
+        undo={"kind": "row.update", "table": "calendar_events", "id": event_id,
+              "fields": {k: row[k] for k in changes}, "expected": calendar_revision({**row, **changes})},
         data={"event_id": event_id, "start": start},
+    )
+
+
+def calendar_cancel(ctx: ToolContext, args: Dict[str, Any]) -> ToolResult:
+    if not args.get("expected"):
+        raise ValueError("Event revision required.")
+    row = local_event(ctx.conn, str(args.get("id", "")), args["expected"])
+    _write_event(ctx.conn, "DELETE FROM calendar_events", row)
+    return ToolResult(
+        summary="cancelled local event {}".format(row["id"][:8]),
+        undo={"kind": "calendar.restore", "event": row},
+        data={"event_id": row["id"]},
     )
 
 
@@ -806,6 +842,7 @@ TOOLS: Dict[str, ToolSpec] = {
     ),
     "calendar.add": ToolSpec("calendar.add", "write", "Add a local calendar event.", calendar_add, "calendar.write", provides_undo=True),
     "calendar.move": ToolSpec("calendar.move", "write", "Move a local calendar event.", calendar_move, "calendar.write", provides_undo=True),
+    "calendar.cancel": ToolSpec("calendar.cancel", "write", "Cancel a local calendar event.", calendar_cancel, "calendar.write", provides_undo=True),
     "calendar.list": ToolSpec("calendar.list", "read", "List local calendar events.", calendar_list, "calendar.read"),
     "message.draft": ToolSpec("message.draft", "write", "Write a message draft under outbox/drafts/.", message_draft, "messages.draft", provides_undo=True),
     "message.send": ToolSpec(
@@ -959,6 +996,27 @@ def apply_undo(ctx: ToolContext, undo: Dict[str, Any]) -> str:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(str(previous), encoding="utf-8")
         return "restored {}".format(rel)
+    if kind == "calendar.restore":
+        event = undo["event"]
+        if event.get("connector") is not None or event.get("external_id") is not None:
+            raise ValueError("Only local events can be restored.")
+        with ctx.conn:
+            ctx.conn.execute(
+                "INSERT INTO calendar_events(id,title,start,end,source_run,created_at)"
+                " VALUES(:id,:title,:start,:end,:source_run,:created_at)", event,
+            )
+        return "restored local event {}".format(event["id"])
+    if undo.get("table") == "calendar_events" and undo.get("expected") and kind in ("row.update", "row.delete"):
+        row = local_event(ctx.conn, str(undo["id"]), undo["expected"])
+        if kind == "row.delete":
+            _write_event(ctx.conn, "DELETE FROM calendar_events", row)
+        else:
+            fields = undo["fields"]
+            if set(fields) != {"start", "end", "title"}:
+                raise ValueError("Invalid calendar undo fields.")
+            _write_event(ctx.conn, "UPDATE calendar_events SET start=:old_start, end=:old_end, title=:old_title",
+                         {**row, **{"old_" + k: v for k, v in fields.items()}})
+        return "reverted local event {}".format(row["id"])
     if kind in ("row.delete", "facts.delete"):
         if kind == "facts.delete":
             from . import evidence

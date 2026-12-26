@@ -36,6 +36,7 @@ from . import (
     runtime,
     scheduler,
     syncops,
+    tools,
     ui_charts,
     webhook,
 )
@@ -591,6 +592,7 @@ def _agenda(events: Iterable[Dict[str, Any]]) -> List[Dict[str, Any]]:
         when = "All day" if all_day else (_clock_label(start) if start else "—")
         rows.append(
             {
+                "event_id": event.get("id"),
                 "sort": start.timestamp() if start else float("inf"),
                 "when": when,
                 "title": str(event.get("title") or "Untitled event"),
@@ -3204,16 +3206,49 @@ def _task_bucket(task: Dict[str, Any], today: date) -> str:
     return "upcoming"
 
 
+def _calendar_actions(event: Dict[str, Any], csrf: str) -> str:
+    if event["connector"] is not None or event["external_id"] is not None:
+        return '<small>Imported · read only</small>'
+    hidden = (
+        _csrf_field(csrf)
+        + '<input type="hidden" name="submission" value="{}">'.format(secrets.token_hex(16))
+        + '<input type="hidden" name="id" value="{}">'.format(esc(event["id"]))
+        + '<input type="hidden" name="expected" value="{}">'.format(tools.calendar_revision(event))
+    )
+    start, end = _parse_moment(event["start"]), _parse_moment(event["end"])
+    edit = ""
+    if (start and end and not _all_day_event(event) and start.date() == end.date()
+            and not any((start.second, start.microsecond, end.second, end.microsecond))):
+        edit = (
+            '<form method="post" action="/ui/calendar" class="filters">{}'
+            '<input type="hidden" name="action" value="move">'
+            '<label>Title <input name="title" maxlength="120" required value="{}"></label>'
+            '<label>Day <input type="date" name="day" required value="{}"></label>'
+            '<label>Start <input type="time" name="start" required value="{}"></label>'
+            '<label>End <input type="time" name="end" required value="{}"></label>'
+            '<button type="submit">Review changes</button></form>'
+        ).format(hidden, esc(event["title"]), start.date().isoformat(), start.strftime("%H:%M"), end.strftime("%H:%M"))
+    return (
+        '<details class="event-actions"><summary>Manage event</summary>{}'
+        '<form method="post" action="/ui/calendar">{}'
+        '<input type="hidden" name="action" value="cancel">'
+        '<button type="submit">Review cancellation</button></form></details>'
+    ).format(edit, hidden)
+
+
 def calendar_page(conn, csrf: str, page_nonce: str, day: date) -> str:
     stamp = day.isoformat()
     zone = datetime.combine(day, datetime.min.time()).astimezone().strftime("%Z (UTC%z)")
-    agenda = _agenda(_events_for_day(conn, day))
+    events = _events_for_day(conn, day)
+    by_id = {event["id"]: event for event in events}
+    agenda = _agenda(events)
     rows = "".join(
         '<li class="agenda-row"><span class="agenda-time">{}</span>'
         '<span class="agenda-rail" aria-hidden="true"><span class="agenda-dot"></span></span>'
-        '<span class="agenda-body"><span class="agenda-title">{}</span>'
-        '<span class="agenda-meta">{}</span></span></li>'.format(
+        '<div class="agenda-body"><span class="agenda-title">{}</span>'
+        '<span class="agenda-meta">{}</span>{}</div></li>'.format(
             esc(row["when"]), esc(row["title"]), esc(row["meta"]),
+            _calendar_actions(by_id[row["event_id"]], csrf),
         ) for row in agenda
     )
     links = []
@@ -5503,6 +5538,27 @@ def commitments_page(
 
 
 
+def _calendar_warning(conn, run: Dict[str, Any]) -> str:
+    """Advisory only. Recompute on each review and disclose no other titles."""
+    for step in (run.get("plan") or {}).get("steps", []):
+        if step.get("tool") not in ("calendar.add", "calendar.move"):
+            continue
+        args = step.get("args") or {}
+        start, end = args.get("start"), args.get("end")
+        if not isinstance(start, str) or not isinstance(end, str):
+            continue
+        exclude = str(args.get("id", "")) if step["tool"] == "calendar.move" else ""
+        rows = conn.execute(
+            "SELECT start, end FROM calendar_events WHERE id <> ?"
+            " AND julianday(start) < julianday(?) AND julianday(end) > julianday(?)"
+            " AND julianday(start) < julianday(end)", (exclude, end, start),
+        )
+        if any(not _all_day_event(dict(row)) for row in rows):
+            return ('<p role="status"><strong>Schedule conflict</strong> · '
+                    'Overlaps another timed event. Approve to keep both.</p>')
+    return ""
+
+
 def approvals_page(
     conn,
     csrf: str,
@@ -5564,7 +5620,7 @@ def approvals_page(
                 created=esc(_short_time(run.get("created_at", ""))),
                 intent=esc(run.get("intent", run.get("tool", "run"))),
                 icon=_icon("approvals"),
-                finding_note=finding_note,
+                finding_note=finding_note + _calendar_warning(conn, run),
                 diff=esc(diff),
                 csrf=esc(csrf),
             )
@@ -5586,11 +5642,16 @@ def approvals_page(
             ),
         )
         if decided == "approve":
-            event = conn.execute(
-                "SELECT start, end FROM calendar_events WHERE source_run = ? ORDER BY start LIMIT 1",
-                (decided_run,),
-            ).fetchone()
-            day = _event_day(dict(event)) if event else None
+            saved = conn.execute("SELECT plan, state FROM runs WHERE id = ?", (decided_run,)).fetchone()
+            steps = json.loads(saved["plan"]).get("steps", []) if saved and saved["plan"] else []
+            day = None
+            if len(steps) == 1 and steps[0].get("tool") in ("calendar.add", "calendar.move", "calendar.cancel"):
+                args = steps[0].get("args", {})
+                if saved["state"] == "completed":
+                    day = _event_day({"start": args.get("start") or args.get("previous_start"),
+                                      "end": args.get("end") or args.get("previous_end")})
+                else:
+                    decision += '<p>Calendar change did not complete. Check the run before trying again.</p>'
             if day:
                 decision += '<a class="head-link" href="/ui/calendar?day={}">View calendar day</a>'.format(
                     day.isoformat()

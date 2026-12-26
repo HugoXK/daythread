@@ -89,6 +89,6 @@ Playwright, Chromium, OpenSSL and Nginx installed. Set `NGINX_BIN` and
 temporary loopback services and uses a disposable certificate and credentials.
 It verifies anonymous access denial, an authorized mobile session, stale fact
 edits, follow-up questions and clearing history with a local model fixture,
-reviewed task drafts, calendar event approval and readback, commitment completion,
+reviewed task drafts, calendar creation, rescheduling and cancellation, commitment completion,
 approval targeting, rejection and run ledgers. It never needs a production URL
 or a paid provider key.

@@ -331,6 +331,95 @@ class CalendarPageTest(WorkspaceTest):
             "end": "14:30",
         }
 
+    def proposal(self, fields):
+        status, headers, body = self.post(self.path, fields)
+        self.assertEqual(status, 303, body[-300:])
+        return headers["Location"].split("#review-")[1]
+
+    def decide(self, run_id, decision="approve"):
+        return self.post("/ui/approvals/" + run_id,
+                         {"csrf": self.csrf(self.path), "decision": decision})
+
+    def event(self):
+        return self.conn.execute("SELECT * FROM calendar_events").fetchone()
+
+    def saved(self):
+        fields = self.fields()
+        self.assertEqual(self.decide(self.proposal(fields))[0], 303)
+        page = self.get(self.path)[2]
+        self.assertIn("Review changes", page)
+        self.assertIn("Review cancellation", page)
+        for name in ("submission", "id", "expected"):
+            fields[name] = re.search(r'name="{}" value="([^"]+)"'.format(name), page).group(1)
+        return dict(fields, action="move", title="新标题", day="2034-07-13")
+
+    def test_edit_cancel_undo_and_preserve_identity(self):
+        fields = self.saved()
+        original = dict(self.event())
+        run_id = self.proposal(fields)
+        self.assertEqual(self.proposal(fields), run_id)
+        self.assertEqual(dict(self.event()), original)
+        self.assertEqual(self.decide(run_id)[0], 303)
+        updated = dict(self.event())
+        self.assertEqual(updated["id"], original["id"])
+        self.assertEqual(updated["title"], "新标题")
+        self.assertIn("2034-07-13", updated["start"])
+        self.assertNotIn("新标题", self.get(self.path)[2])
+        page = self.get(self.path + "?day=2034-07-13")[2]
+        self.assertIn("新标题", page)
+        fields.update(action="cancel", expected=re.search(r'name="expected" value="([^"]+)"', page).group(1))
+        cancel_id = self.proposal(fields)
+        self.assertEqual(self.proposal(fields), cancel_id)
+        self.assertEqual(dict(self.event()), updated)
+        self.assertEqual(self.decide(cancel_id)[0], 303)
+        self.assertIsNone(self.event())
+        runtime.undo_run(self.conn, self.home, cancel_id)
+        self.assertEqual(dict(self.event()), updated)
+        runtime.undo_run(self.conn, self.home, run_id)
+        self.assertEqual(dict(self.event()), original)
+
+    def test_conflicts_ignore_self_adjacent_times_and_rejected_proposals(self):
+        fields = self.saved()
+        fields.update(day=date.today().isoformat(), start="13:15")
+        edit = self.proposal(fields)
+        self.assertNotIn("Schedule conflict", self.get("/ui/approvals")[2])
+        self.decide(edit, "reject")
+        adjacent = self.proposal(dict(self.fields(), start="14:30", end="15:00"))
+        self.assertNotIn("Schedule conflict", self.get("/ui/approvals")[2])
+        self.decide(adjacent, "reject")
+        overlap = self.proposal(dict(self.fields(), start="14:29", end="15:00"))
+        self.assertIn("Schedule conflict", self.get("/ui/approvals")[2])
+        self.decide(overlap, "reject")
+        self.assertNotIn("Schedule conflict", self.get("/ui/approvals")[2])
+
+    def test_pending_cancel_cannot_delete_later_edit(self):
+        fields = self.saved()
+        cancel = dict(fields, action="cancel")
+        run_id = self.proposal(cancel)
+        self.decide(self.proposal(fields))
+        self.assertEqual(self.post(self.path, cancel)[0], 400)
+        self.decide(run_id)
+        self.assertNotEqual(runtime.get_run(self.conn, run_id)["state"], "completed")
+        self.assertEqual(self.event()["title"], fields["title"])
+        with self.assertRaises(ValueError):
+            runtime.undo_run(self.conn, self.home, self.event()["source_run"])
+        self.assertIsNotNone(self.event())
+
+    def test_reject_cancel_and_block_imported_or_forged_action(self):
+        fields = self.saved()
+        cancel = dict(fields, action="cancel")
+        self.decide(self.proposal(cancel), "reject")
+        self.assertIsNotNone(self.event())
+        for change in ({"expected": ""}, {"action": "connector.call"}, {"action": "add"}):
+            self.assertEqual(self.post(self.path, {**fields, **change})[0], 400)
+        self.conn.execute("UPDATE calendar_events SET connector='mock.gcal', external_id='x'")
+        self.conn.commit()
+        page = self.get(self.path)[2]
+        self.assertIn("Imported · read only", page)
+        self.assertNotIn("Review cancellation", page)
+        self.assertEqual(self.post(self.path, cancel)[0], 400)
+        self.assertIsNotNone(self.event())
+
     def test_review_approve_and_find_on_both_pages(self):
         fields = self.fields()
         status, headers, _ = self.post(self.path, fields)

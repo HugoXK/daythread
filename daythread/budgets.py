@@ -88,6 +88,7 @@ TOOL_ESTIMATES: Dict[str, Dict[str, float]] = {
     "task.list": {"tool_calls": 1, "egress_bytes": 0, "seconds": 5, "tokens": 0},
     "calendar.add": {"tool_calls": 1, "egress_bytes": 0, "seconds": 5, "tokens": 0},
     "calendar.move": {"tool_calls": 1, "egress_bytes": 0, "seconds": 5, "tokens": 0},
+    "calendar.cancel": {"tool_calls": 1, "egress_bytes": 0, "seconds": 5, "tokens": 0},
     "calendar.list": {"tool_calls": 1, "egress_bytes": 0, "seconds": 5, "tokens": 0},
     "message.draft": {"tool_calls": 1, "egress_bytes": 0, "seconds": 5, "tokens": 0},
     "message.send": {"tool_calls": 1, "egress_bytes": 0, "seconds": 10, "tokens": 0},
