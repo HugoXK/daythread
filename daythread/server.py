@@ -469,6 +469,9 @@ def _make_handler(
                     page = ui.calendar_page(conn, ui.csrf_token(csrf_secret, token), page_nonce, day)
                     self._html(200, page, request_id, page_nonce)
                     return
+                if path == "/ui/ask/setup" and method in ("GET", "POST"):
+                    self._handle_model_setup(conn, method, request_id)
+                    return
                 if path == "/ui/ask" and method in ("GET", "POST"):
                     self._handle_ui_ask(conn, method, request_id)
                     return
@@ -2189,6 +2192,58 @@ def _make_handler(
             if request_id:
                 self.send_header("X-Request-Id", request_id)
             self.end_headers()
+
+        def _handle_model_setup(self, conn, method: str, request_id: str) -> None:
+            if not _ui_enabled(conn):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = self._ui_form(request_id) if method == "POST" else {}
+            if form is None:
+                return
+            gateway = models.ModelGateway(conn, home=home)
+            status, error, options = 200, "", None
+            try:
+                state = gateway.setup_state()
+            except (DaythreadError, ValueError, TypeError):
+                self._problem_page(error_for_code("validation_error", "Check server model settings."), request_id)
+                return
+            kind = state["kind"]
+            if method == "POST":
+                try:
+                    limit = int(get_setting(conn, "api.rate_limit_per_minute", "120") or 120)
+                except (TypeError, ValueError):
+                    limit = 120
+                if not _rate_limit(conn, token, limit):
+                    self._problem_page(error_for_code("rate_limited"), request_id)
+                    return
+                kind = (form.get("kind") or [""])[-1]
+                revision = (form.get("revision") or [""])[-1]
+                action = (form.get("action") or [""])[-1]
+                allowed = {"csrf", "action", "kind", "revision", "model"}
+                if set(form) - allowed or any(len(values) != 1 for values in form.values()):
+                    status, error = 400, "Invalid setup fields."
+                elif state["blocked"]:
+                    status, error = 403, state["blocked"]
+                elif revision != state["revision"]:
+                    status, error = 409, "Model settings changed. Reload setup and check again."
+                else:
+                    try:
+                        if action == "discover" and kind in models.LOCAL_KINDS:
+                            options = gateway.setup_options(kind, revision)
+                        elif action == "save" and kind in (*models.LOCAL_KINDS, "echo"):
+                            gateway.save_local_setup(kind, (form.get("model") or [""])[-1], revision)
+                            self._redirect("/ui/ask", request_id)
+                            return
+                        else:
+                            status, error = 400, "Choose a supported local runtime."
+                    except ValidationError:
+                        status, error = 409, "Model or configuration changed. Check the installed models again."
+                    except (DaythreadError, ValueError, OSError):
+                        status, error = 502, "Cannot list models. Check that the server can reach the runtime."
+            page_nonce = ui.nonce()
+            page = ui.model_setup_page(conn, ui.csrf_token(csrf_secret, token), page_nonce,
+                                       state, kind, options, error)
+            self._html(status, page, request_id, page_nonce)
 
         def _handle_ui_ask(self, conn, method: str, request_id: str) -> None:
             if not _ui_enabled(conn):

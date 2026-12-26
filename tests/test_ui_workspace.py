@@ -115,6 +115,112 @@ class OperatorAccessTest(WorkspaceTest):
         self.assertEqual(self.get("/v1/tasks", headers)[0], 401)
 
 
+class ModelSetupTest(WorkspaceTest):
+    path = "/ui/ask/setup"
+
+    def form(self):
+        status, _, page = self.get(self.path)
+        self.assertEqual(status, 200)
+        return {
+            "csrf": self.csrf(self.path),
+            "revision": re.search(r'name="revision" value="([^"]+)"', page).group(1),
+            "kind": "ollama", "action": "discover",
+        }
+
+    def test_discover_save_ask_and_reset(self):
+        from tests.test_models import _CapabilityServer
+
+        with _CapabilityServer() as provider:
+            set_setting(self.conn, "model.local.base_url", provider.url)
+            provider.httpd.models += ['<img src="x">']
+            fields = self.form()
+            status, _, page = self.post(self.path, fields)
+            self.assertEqual(status, 200)
+            self.assertIn("llama3.2:1b", page)
+            self.assertNotIn('<img src="x">', page)
+            self.assertEqual(provider.httpd.chat_bodies, [])
+            self.assertEqual(models.ModelGateway(self.conn).config()["provider"], "local.echo")
+            save = dict(fields, action="save", model="llama3.2:1b")
+            status, headers, _ = self.post(self.path, save)
+            self.assertEqual((status, headers["Location"]), (303, "/ui/ask"))
+            self.assertEqual(self.post(self.path, save)[0], 409)
+            page = self.get("/ui/ask")[2]
+            self.assertIn("local.ollama", page)
+            ticket = re.search(r'name="ticket" value="([^"]+)"', page).group(1)
+            self.assertEqual(self.post("/ui/ask", {"csrf": fields["csrf"], "ticket": ticket,
+                                                  "prompt": "你好"})[0], 200)
+            self.assertEqual(provider.httpd.chat_bodies[0]["model"], "llama3.2:1b")
+            self.assertEqual(self.conn.execute("SELECT model FROM model_usage").fetchone()[0], "llama3.2:1b")
+            self.assertEqual(self.post(self.path, dict(self.form(), action="save", kind="echo"))[0], 303)
+            self.assertEqual(models.ModelGateway(self.conn).config()["provider"], "local.echo")
+            self.assertEqual(self.conn.execute(
+                "SELECT count(*) FROM events WHERE type='model.setup.changed'"
+            ).fetchone()[0], 2)
+
+    def test_empty_missing_forged_and_changed_during_discovery(self):
+        from tests.test_models import _CapabilityServer
+
+        with _CapabilityServer() as provider:
+            set_setting(self.conn, "model.local.base_url", provider.url)
+            fields = self.form()
+            provider.httpd.models = []
+            self.assertIn("No models available", self.post(self.path, fields)[2])
+            save = dict(fields, action="save", model="missing")
+            self.assertEqual(self.post(self.path, save)[0], 409)
+            self.assertEqual(self.post(self.path, dict(fields, kind="openai.compatible"))[0], 400)
+            self.assertEqual(self.post(self.path, dict(fields, base_url="http://example.org"))[0], 400)
+
+            def change():
+                other = connect(self.db_path)
+                try:
+                    set_setting(other, "model.local.model", "different")
+                finally:
+                    other.close()
+                return ["missing"]
+
+            with mock.patch.object(models.LocalOllamaProvider, "list_local_models", side_effect=change):
+                self.assertEqual(self.post(self.path, save)[0], 409)
+            state = models.ModelGateway(self.conn).setup_state()
+            self.assertEqual((state["provider"], state["model"]), ("local.echo", "different"))
+
+    def test_access_controls_and_no_network_on_get(self):
+        with mock.patch.object(models.LocalOllamaProvider, "list_local_models") as discover:
+            fields = self.form()
+            self.assertEqual(self.post(self.path, dict(fields, csrf="invalid"))[0], 403)
+            for key, value in (("model.routes", '{"routes":[]}'), ("model.fallback", "local.echo"),
+                               ("model.provider", "openai.compatible"),
+                               ("model.local.base_url", "http://example.com")):
+                set_setting(self.conn, key, value)
+                self.assertEqual(self.post(self.path, fields)[0], 403)
+                set_setting(self.conn, key, models.DEFAULTS[key])
+            controls.freeze(self.conn, "all", "maintenance")
+            self.assertEqual(self.post(self.path, fields)[0], 403)
+            set_setting(self.conn, "api.ui_enabled", "0")
+            self.assertEqual(self.get(self.path)[0], 404)
+            self.assertEqual(self.post(self.path, fields)[0], 404)
+            discover.assert_not_called()
+
+    def test_audit_failure_rolls_back_setup(self):
+        gateway = models.ModelGateway(self.conn)
+        state = gateway.setup_state()
+        with mock.patch.object(models.LocalOllamaProvider, "list_local_models", return_value=["sample"]), \
+                mock.patch.object(models.ledger, "append_event", side_effect=RuntimeError("audit failed")):
+            with self.assertRaises(RuntimeError):
+                gateway.save_local_setup("ollama", "sample", state["revision"])
+        self.assertEqual(gateway.setup_state(), state)
+
+    def test_discovery_failure_is_sanitized_and_rate_limited(self):
+        set_setting(self.conn, "api.rate_limit_per_minute", "1")
+        fields = self.form()
+        with mock.patch.object(models.LocalOllamaProvider, "list_local_models",
+                               side_effect=models.ProviderError("secret-detail")) as discover:
+            status, _, page = self.post(self.path, fields)
+            self.assertEqual(status, 502)
+            self.assertNotIn("secret-detail", page)
+            self.assertEqual(self.post(self.path, fields)[0], 429)
+            discover.assert_called_once()
+
+
 class AskPageTest(WorkspaceTest):
     def fields(self):
         status, headers, page = self.get("/ui/ask")

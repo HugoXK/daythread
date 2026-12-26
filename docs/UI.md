@@ -108,10 +108,23 @@ when another change was approved while the proposal was pending.
 ### Ask (`/ui/ask`)
 
 Open Ask to review the model chain, destination hosts and daily token usage.
-A fresh install uses `local.echo` for connectivity checks. For a local model,
-start Ollama with an installed model, set `model.local.model` to its name and
-`model.provider` to `local.ollama`, then reload Ask. The model must be
-reachable from the Daythread server, including when running in a container.
+A fresh install uses `local.echo` for connectivity checks. To generate answers,
+open **Local model setup**. Start Ollama with an installed model on port
+11434, or llama.cpp with a loaded GGUF on port 8080. Both must listen on
+the Daythread server's loopback interface. For Docker, see the
+[optional llama.cpp service](../deploy/README.md#local-inference-with-docker).
+
+Choose the runtime, select **Check connection**, choose an installed model,
+then **Use this model**. Discovery only lists names. Send a question in Ask
+to check generation. Changes apply to the workspace default, including
+background jobs. The page lists up to 200 names and checks availability
+again on save. A changed route invalidates open conversation forms.
+**Switch to echo test** stops using the model without uninstalling it.
+
+Web setup leaves any custom routes, fallback providers and remote endpoints
+under server control. It cannot change URLs, download models, or store API keys.
+The default Ollama origin automatically maps to port 8080 for llama.cpp.
+A custom `model.local.base_url` overrides both defaults.
 
 Each follow-up includes the new message and up to eight preceding exchanges.
 Oldest pairs drop first to fit the smaller of the configured input limit and

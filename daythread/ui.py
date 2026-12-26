@@ -3778,6 +3778,62 @@ def facts_page(
     )
 
 
+def model_setup_page(conn, csrf, page_nonce, state, kind, options, error):
+    hidden = _csrf_field(csrf) + '<input type="hidden" name="revision" value="{}">'.format(esc(state["revision"]))
+    current = state["provider"]
+    if current in ("local.ollama", "local.llamacpp"):
+        current += " · " + (state["model"] or "auto")
+    parts = [
+        '<header class="page-head"><div><p class="eyebrow">Ask</p><h1>Local model setup</h1>'
+        '<p>Current provider · {}</p></div><a href="/ui/ask">Back to Ask</a></header>'.format(esc(current)),
+        _controls_banner(conn),
+    ]
+    if error or state["blocked"]:
+        parts.append('<p class="panel" role="alert">{}</p>'.format(esc(error or state["blocked"])))
+    if not state["blocked"]:
+        parts.append(
+            '<section class="panel"><h2>Find installed models</h2>'
+            '<p>Start Ollama or llama-server on the Daythread server. In Docker, the runtime must '
+            'share its network namespace. Discovery reads model names only.</p>'
+            '<form method="post" action="/ui/ask/setup" class="filters">{}'
+            '<input type="hidden" name="action" value="discover">'
+            '<label>Runtime <select name="kind"><option value="ollama">Ollama</option>'
+            '<option value="llamacpp"{}>llama.cpp</option></select></label>'
+            '<button type="submit">Check connection</button></form></section>'.format(
+                hidden, " selected" if kind == "llamacpp" else "",
+            )
+        )
+        if options:
+            choices = "".join('<option value="{}"{}>{}</option>'.format(
+                esc(name), " selected" if state["model"] == name else "", esc(name)
+            ) for name in options)
+            parts.append(
+                '<section class="panel"><h2>Connection verified</h2>'
+                '<p>Saving changes the default model for this workspace, including background jobs. '
+                'Open Ask to test a generated answer.</p>'
+                '<form method="post" action="/ui/ask/setup" class="filters">{}'
+                '<input type="hidden" name="action" value="save">'
+                '<input type="hidden" name="kind" value="{}">'
+                '<label>Installed model <select name="model" required>{}</select></label>'
+                '<button class="primary" type="submit">Use this model</button></form></section>'.format(
+                    hidden, esc(kind), choices,
+                )
+            )
+        elif options == []:
+            parts.append('<p class="panel" role="status">No models available. Install a model on the server '
+                         'and check the connection again.</p>')
+        if state["provider"] != "local.echo":
+            parts.append(
+                '<section class="panel"><h2>Echo test</h2><p>Switch the workspace back to repeating '
+                'input without inference. Your local model stays installed.</p>'
+                '<form method="post" action="/ui/ask/setup">{}'
+                '<input type="hidden" name="action" value="save">'
+                '<input type="hidden" name="kind" value="echo">'
+                '<button type="submit">Switch to echo test</button></form></section>'.format(hidden)
+            )
+    return _shell("Local model setup", page_nonce, "".join(parts), {}, "")
+
+
 def ask_page(
     conn, csrf: str, page_nonce: str, preview: Dict[str, Any], ticket: str,
     prompt: str = "", reply: Optional[Dict[str, Any]] = None, error: str = "",
@@ -3838,6 +3894,7 @@ def ask_page(
     parts.append('</ol><p class="muted">{} tokens used today (UTC) · daily limit {} · {}</p>'.format(
         int(preview["used"]), int(preview["budget"]) or "unlimited", esc(preview["egress"]),
     ))
+    parts.append('<p><a class="head-link" href="/ui/ask/setup">Local model setup</a></p>')
     if echo:
         parts.append(
             '<p>This workspace uses an echo test. It repeats your text. '

@@ -100,7 +100,7 @@ class A11yTest(unittest.TestCase):
         return re.search(r'<style nonce="[^"]*">(.*?)</style>', body, re.S).group(1)
 
     def test_landmarks_and_skip_link(self):
-        for path in PAGES:
+        for path in (*PAGES, "/ui/ask/setup"):
             status, _, body = self.get(path)
             self.assertEqual(status, 200, path)
             self.assertEqual(body.count('<header class="top">'), 1, path)
@@ -129,7 +129,7 @@ class A11yTest(unittest.TestCase):
         # The CSP allows only nonce-bearing <style> blocks, so an inline
         # ``style`` attribute is silently dropped by the browser. Meters use
         # <progress> instead; this keeps the rule from regressing.
-        for path in PAGES:
+        for path in (*PAGES, "/ui/ask/setup"):
             status, _, body = self.get(path)
             self.assertEqual(status, 200, path)
             self.assertNotIn(' style="', body, path)

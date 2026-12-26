@@ -40,7 +40,7 @@ class _BenchHandler(BaseHTTPRequestHandler):
             self._send({"model_info": {"llama.context_length": 4096},
                         "capabilities": ["completion"]})
             return
-        if self.path == "/chat/completions":
+        if self.path == "/v1/chat/completions":
             payload = json.loads(body.decode("utf-8"))
             self._send({
                 "model": payload.get("model", ""),

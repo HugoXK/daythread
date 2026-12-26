@@ -54,7 +54,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self._record()
-        if self.path != "/chat/completions":
+        if self.path != "/v1/chat/completions":
             self._json({"error": "not found"}, 404)
             return
         self.server.chat_bodies.append(json.loads(body.decode("utf-8")))
@@ -172,6 +172,17 @@ class ModelLocalTest(unittest.TestCase):
         ).fetchall()
         self.assertEqual([item["target"] for item in audit], ["local.ollama"])
 
+    @unittest.skipUnless(models.crypto.HAVE_CRYPTO, "encrypted cache requires crypto")
+    def test_changing_installed_model_does_not_reuse_previous_answer(self):
+        with FakeOllama() as server:
+            self.configure(server.url)
+            gateway = models.ModelGateway(self.conn, home=self.home)
+            messages = [{"role": "user", "content": "same prompt"}]
+            for name in ("alpha", "beta", "beta"):
+                self.set("model.local.model", name)
+                self.assertEqual(gateway.chat(messages).model, name)
+            self.assertEqual([body["model"] for body in server.httpd.chat_bodies], ["alpha", "beta"])
+
     def test_local_chat_request_shape(self):
         with FakeOllama() as server:
             provider = self.provider(
@@ -181,7 +192,7 @@ class ModelLocalTest(unittest.TestCase):
             self.assertEqual(provider.timeout, 2.5)
             provider.complete("ignored", [{"role": "user", "content": "hi"}], 0.2, 32)
             request = server.requests[-1]
-            self.assertEqual((request["method"], request["path"]), ("POST", "/chat/completions"))
+            self.assertEqual((request["method"], request["path"]), ("POST", "/v1/chat/completions"))
             headers = {key.lower(): value for key, value in request["headers"].items()}
             self.assertEqual(headers.get("content-type"), "application/json")
             self.assertEqual(headers.get("authorization"), "Bearer ollama")
