@@ -1874,6 +1874,7 @@ class ModelGateway:
                 sensitivity=sensitivity,
                 response_format=response_format,
                 tools=tools,
+                expected_revision=expected_revision,
             )
             if span is not None:
                 span.set_attribute("model.provider", response.provider)
@@ -1894,6 +1895,7 @@ class ModelGateway:
         sensitivity: str = "normal",
         response_format: Optional[Dict[str, Any]] = None,
         tools: Optional[List[Dict[str, Any]]] = None,
+        expected_revision: Optional[str] = None,
     ) -> ModelResponse:
         normalized = _validate_messages(messages)
         config = self.config()
