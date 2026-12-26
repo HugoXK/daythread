@@ -2,7 +2,8 @@ FROM python:3.12-slim
 
 WORKDIR /app
 COPY . /app
-RUN pip install --no-cache-dir -e ".[crypto]"
+RUN chmod -R a+rX /app/daythread \
+    && pip install --no-cache-dir -e ".[crypto]"
 
 # Run unprivileged. The only writable path at runtime is the /data volume, so a
 # read-only root mount works; the CI smoke step asserts both.

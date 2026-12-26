@@ -773,7 +773,9 @@ class LocalOllamaProvider(OpenAICompatibleProvider):
             elif reason in ("connect_failed", "read_failed", "dns_failed", "timeout"):
                 message = (
                     "model.local.base_url is unreachable at {}: {}; start the "
-                    "runtime with `ollama serve`".format(url, exc)
+                    "runtime with `{}`".format(
+                        url, exc, "llama-server -m <model.gguf>" if self.kind == "llamacpp" else "ollama serve"
+                    )
                 )
             else:
                 message = (

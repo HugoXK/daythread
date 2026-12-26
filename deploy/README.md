@@ -59,10 +59,41 @@ docker compose -f deploy/docker-compose.yml up -d --build
 docker compose -f deploy/docker-compose.yml exec api dt serve --print-token
 ```
 
+Service startup omits the API credential and any supplied relay credential.
+Run the token command only in a private terminal. Rotate credentials if
+previous deployments sent them to shared logs.
+
 The API is published on `127.0.0.1:8765`; the relay on `127.0.0.1:8788`;
 Prometheus on `127.0.0.1:9090`. Volumes hold the SQLite database, master key,
 backups, and relay bundles. Import `grafana/daythread.json` for a starter
 dashboard.
+
+## Local inference with Docker
+
+For CPU inference, use a trusted, instruction-tuned GGUF file outside the
+build context. Verify its checksum and license first. Ensure the model is
+readable by the container user, including on rootless Docker. Grant read
+access to that user without sharing private model files broadly. Keep the relay token
+and proxy key configured as above. Run from the repository root with Docker
+Compose v2.17 or newer.
+
+```bash
+export DAYTHREAD_GGUF=/absolute/path/to/model.gguf
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.llama.yml up -d --build api llama
+docker compose -f deploy/docker-compose.yml -f deploy/docker-compose.llama.yml logs --tail 30 llama
+```
+
+The optional service shares the API network namespace, binds only to
+127.0.0.1:8080, and mounts one read-only model file. It has no Daythread
+data mount. Use only trusted runtime images. Keep the same two Compose
+files when recreating the API so the model follows the new namespace.
+
+After model loading finishes, open **Ask → Local model setup**, choose
+**llama.cpp**, check the connection and select **workspace-chat**. Send
+a short prompt in Ask. Slow CPUs may need a larger
+`model.local.timeout_seconds`. This configuration uses one inference slot
+with a 4096-token context. To disable inference, first switch to echo in
+Ask, then stop the llama service using the same Compose files.
 
 ## systemd
 
@@ -92,3 +123,8 @@ edits, follow-up questions and clearing history with a local model fixture,
 reviewed task drafts, calendar creation, rescheduling and cancellation, commitment completion,
 approval targeting, rejection and run ledgers. It never needs a production URL
 or a paid provider key.
+
+To include real inference in the browser test, start a disposable llama.cpp
+server with one model on loopback and set `SMOKE_LLAMA_PORT` to its port.
+The test sends an arithmetic question, checks for 42, switches back to echo
+and runs the regular fixture tests. Use a model that can answer simple math.
