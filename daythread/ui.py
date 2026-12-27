@@ -1200,6 +1200,9 @@ progress.budget::-moz-progress-bar{background:var(--accent);border-radius:999px}
 .field{display:flex;flex-direction:column;gap:5px;min-width:0}
 .field>span{font-size:9.5px;text-transform:uppercase;letter-spacing:.1em;color:var(--faint);font-weight:600}
 .field input,.field select{width:100%}
+.answer-form{display:grid;gap:16px;max-width:42rem;grid-template-columns:minmax(0,1fr)}
+.answer-form textarea{font:inherit;color:inherit;background:transparent;padding:10px;border:1px solid var(--border);border-radius:8px;resize:vertical}
+.answer-form button{justify-self:start}
 button.primary{background:linear-gradient(180deg,#aeb7ff,#8f99ff);border-color:#8f99ff;color:#0a0b10}
 button.primary:hover{background:linear-gradient(180deg,#bcc4ff,#9aa3ff);border-color:#a3adff}
 .task-list{list-style:none;margin:0;padding:0;display:flex;flex-direction:column}
@@ -1591,6 +1594,7 @@ html[data-theme=dark]{
  .inbox-queue .queue-item{grid-template-columns:minmax(0,1fr) auto;gap:4px 10px}
  .inbox-queue .queue-item>.badge{grid-column:1;grid-row:1;justify-self:start}
  .inbox-queue .queue-main{grid-column:1;grid-row:2}
+ .inbox-queue .queue-cta{display:inline-flex;align-items:center;min-height:44px}
  .inbox-queue .queue-cta,.inbox-queue .queue-action{grid-column:2;grid-row:1/span 2}
  .hero{padding:18px}
  .hero-time{font-size:30px;gap:9px}
@@ -3293,7 +3297,7 @@ def inbox_page(
     data = inbox.summary(conn)
     counts = data["by_kind"]
     chosen = str(kind or "")
-    if chosen not in ("approval", "conflict", "commitment", "task"):
+    if chosen not in ("approval", "human_task", "conflict", "commitment", "task"):
         chosen = ""
     items = [
         item for item in data["items"] if not chosen or item["kind"] == chosen
@@ -3303,6 +3307,7 @@ def inbox_page(
     for label, key in (
         ("All", ""),
         ("Approvals", "approval"),
+        ("Questions", "human_task"),
         ("Conflicts", "conflict"),
         ("Commitments", "commitment"),
         ("Tasks", "task"),
@@ -3356,15 +3361,16 @@ def inbox_page(
         )
 
     summary = " · ".join(
-        _count(count, kind)
+        _count(count, "question" if kind == "human_task" else kind)
         for kind, count in sorted(counts.items())
     ) or "nothing waiting"
+    label = "question" if chosen == "human_task" else chosen
     if chosen:
         queue_html = "".join(rows) or (
             '<li class="empty">No {label} right now. '
             '<a href="/ui/inbox">Show all {total} open items</a>.</li>'
         ).format(
-            label=esc(chosen),
+            label=esc(label),
             total=len(data["items"]),
         )
     else:
@@ -3374,11 +3380,11 @@ def inbox_page(
         )
     view_line = "{} · {} in view".format(summary, len(items))
     if chosen:
-        view_line = "showing {} · {}".format(chosen, _count(len(items), "item"))
+        view_line = "showing {} · {}".format(label, _count(len(items), "item"))
     body = [
         '<header class="page-head"><div><p class="eyebrow">Decisions</p>'
         "<h1>Inbox</h1>"
-        '<p class="muted">Every approval, conflict, commitment and task due by today '
+        '<p class="muted">Every approval, question, conflict, commitment and task due by today '
         "in one queue. Each item keeps its own rules; tasks can be completed "
         "here, everything else opens its own page.</p></div></header>",
         _controls_banner(conn),
@@ -5843,6 +5849,11 @@ def run_detail_page(conn, page_nonce: str, run_id: str, home=None) -> str:
         id=esc(run_id),
         trace=esc(run.get("trace_id") or "—"),
     )
+    waiting_on = run.get("waiting_on")
+    if run_state == "waiting" and isinstance(waiting_on, dict) and waiting_on.get("human_task"):
+        meta += '<p><a href="/ui/questions/{}">Review waiting question →</a></p>'.format(
+            esc(waiting_on["human_task"])
+        )
     findings = run.get("findings") or []
     dlp_info = run.get("dlp") or {}
     finding_note = ""

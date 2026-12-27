@@ -65,8 +65,8 @@ def collect(
                 ),
                 "badge": "answer",
                 "tone": "warn",
-                "href": "/ui/inbox",
-                "cta": "Answer in dt",
+                "href": "/ui/questions/" + task["id"],
+                "cta": "Answer" if task["assignee"] in ("user", "any") else "View",
                 "rank": 1,
                 "due": None,
             }
