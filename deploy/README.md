@@ -51,6 +51,45 @@ returns 404 through the proxy. Check that no alternate public route reaches
 port 8765. If external actions were frozen after failed authentication,
 review proxy logs and client credentials before using `dt unfreeze` locally.
 
+## Hosted OAuth callbacks
+
+For a browser on another machine, set `DAYTHREAD_UI_ORIGIN` alongside
+`DAYTHREAD_UI_PROXY_KEY` and restart the API. Use the exact public HTTPS
+origin without a path or trailing slash. Include a non-default port if used.
+Keep the hostname in `api.allowed_hosts`. Only one API process should serve
+this origin. Pending authorizations are in memory and expire after five
+minutes or on restart.
+
+```bash
+export DAYTHREAD_UI_ORIGIN=https://daythread.example.com
+dt config set oauth.google.client_id YOUR_WEB_CLIENT_ID
+```
+
+Use the same Daythread home as the API. For a confidential client, supply
+the secret through stdin to `dt connector secret set google` in a private
+session. See [vault setup](../docs/CLI.md#oauth-client-secrets). In Compose,
+set the environment before recreating the API and run configuration
+commands inside the API container.
+
+1. Open Connections over the authenticated proxy. Copy each connector's
+   callback URL into the provider's web client registration. Google Calendar
+   uses `https://daythread.example.com/ui/oauth/callback/google.calendar`.
+   Gmail needs its own entry ending in `google.gmail`.
+2. Keep proxy authentication enabled on callbacks. Preserve the exact Host
+   including any non-default port and overwrite X-Forwarded-Proto with HTTPS.
+   The sample Nginx site omits callback access logs. Configure any CDN,
+   load balancer and tracing system to omit query strings as well.
+3. Choose **Authorize in browser**, check the requested permissions, then
+   **Continue to provider**. Finish in the same browser and use **Sync now**.
+   A new attempt supersedes the previous one for that connector.
+4. To disable web authorization, unset the origin and restart the API.
+   Existing tokens remain in the encrypted vault. Disconnect clears the
+   local token but keeps imported items. Revoke provider access separately.
+
+Hosted login uses built-in provider endpoints. Custom endpoints and native
+desktop clients can still use the local CLI consent flow. No callback port
+needs to be exposed.
+
 ## Docker Compose
 
 ```bash

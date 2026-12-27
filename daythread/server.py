@@ -37,6 +37,7 @@ from . import (
     events,
     evidence,
     export,
+    hosted_oauth,
     human,
     ledger,
     memory,
@@ -192,6 +193,8 @@ def _connector_notice(raw: str) -> Optional[Dict[str, Any]]:
             notice["cap_limit"] = int(parts[6]) or None
             notice["cap_reason"] = None if parts[7] == "-" else parts[7]
         return notice
+    if len(parts) == 2 and parts[0] in ("granted", "expired", "denied", "changed", "failed", "paused") and _CONNECTOR_ID.fullmatch(parts[1]):
+        return {"kind": parts[0], "id": parts[1]}
     if len(parts) == 2 and parts[0] == "off" and _CONNECTOR_ID.match(parts[1]):
         return {"kind": "disconnect", "id": parts[1]}
     return None
@@ -402,11 +405,21 @@ def _make_handler(
         # Remote pages must never receive the API credential.
         ui_embed_token = False
 
+    origin = os.environ.get("DAYTHREAD_UI_ORIGIN", "")
+    hosted = None
+    if origin:
+        if not proxy_key:
+            raise ValueError("DAYTHREAD_UI_ORIGIN requires DAYTHREAD_UI_PROXY_KEY")
+        origin = hosted_oauth.validate_origin(origin)
+        hosted = hosted_oauth.HostedOAuth(home, origin)
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "daythread/{}".format(__version__)
 
         def log_message(self, fmt: str, *args: Any) -> None:
-            obs.get_logger().debug(fmt % args)
+            # BaseHTTPRequestHandler includes the complete request target by default.
+            if "?" not in getattr(self, "requestline", ""):
+                obs.get_logger().debug(fmt % args)
 
         def do_GET(self) -> None:  # noqa: N802 - http.server API
             self._handle("GET")
@@ -436,6 +449,9 @@ def _make_handler(
                     if not self._ui_access_allowed():
                         self._problem(error_for_code("unauthorized", "Use the authenticated UI proxy"), request_id)
                         return
+                if path.startswith(hosted_oauth.PREFIX) and method == "GET":
+                    self._hosted_callback(conn, parsed, request_id)
+                    return
                 if path == "/v1/health":
                     payload = {"ok": True, "version": __version__}
                     try:
@@ -734,6 +750,7 @@ def _make_handler(
                                 conn, ui_embed_token, token
                             ),
                             notice=_connector_notice(raw_flash),
+                            callback_base=(origin + hosted_oauth.PREFIX if hosted else "" if proxy_key else None),
                         ),
                         request_id,
                         page_nonce,
@@ -1893,7 +1910,7 @@ def _make_handler(
             obs.get_logger().debug(
                 "access %s %s security_headers=%s",
                 getattr(self, "command", "-"),
-                getattr(self, "path", "-"),
+                getattr(self, "path", "-").partition("?")[0],
                 json.dumps(headers, sort_keys=True),
             )
 
@@ -2556,6 +2573,39 @@ def _make_handler(
             scheme = "https" if isinstance(self.request, ssl.SSLSocket) else "http"
             return "{}://{}:{}/ui/connections".format(scheme, host, port)
 
+        def _hosted_origin_matches(self) -> bool:
+            hosts = self.headers.get_all("Host", [])
+            return (len(hosts) == 1 and "https://" + hosts[0].lower() == origin
+                    and self.headers.get_all("X-Forwarded-Proto", []) == ["https"])
+
+        def _hosted_callback(self, conn, parsed, request_id: str) -> None:
+            connector_id = parsed.path[len(hosted_oauth.PREFIX):]
+            if not hosted or not _ui_enabled(conn) or not _CONNECTOR_ID.fullmatch(connector_id):
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            if not self._hosted_origin_matches():
+                self._problem(error_for_code("invalid_host"), request_id)
+                return
+            browser = _read_cookie(self.headers.get("Cookie"), hosted_oauth.cookie_name(connector_id))
+            try:
+                result = hosted.finish(conn, connector_id, browser, parse_qs(parsed.query, keep_blank_values=True))
+            except PolicyDeniedError:
+                result = "paused"
+            except Exception:
+                # Provider errors can contain the authorization code or token.
+                result = "failed"
+            if not result:
+                self._problem_page(error_for_code(
+                    "validation_error", "Invalid or expired authorization. Start again from Connections."
+                ), request_id)
+                return
+            self._redirect(
+                "/ui/connections", request_id,
+                cookie="{}={}:{}; Path=/ui; Max-Age=30; Secure; HttpOnly; SameSite=Lax".format(
+                    _CONNECTOR_COOKIE, result, connector_id,
+                ),
+            )
+
         def _start_oauth(self, connector_id: str, db_path: Any, home: Any) -> str:
             """Start the loopback consent flow and return the provider URL.
 
@@ -2626,6 +2676,28 @@ def _make_handler(
                             "connector {} does not use OAuth; connect it "
                             "instead".format(connector_id)
                         )
+                    if proxy_key:
+                        if not hosted or not self._hosted_origin_matches():
+                            self._problem_page(error_for_code(
+                                "validation_error", "Configure DAYTHREAD_UI_ORIGIN and use its HTTPS address."
+                            ), request_id)
+                            return
+                        try:
+                            location, cookie, scopes = hosted.start(conn, connector_id)
+                        except PolicyDeniedError:
+                            self._problem_page(error_for_code("policy_denied", "Check Trust before authorizing."), request_id)
+                            return
+                        except (DaythreadError, ValueError):
+                            self._problem_page(error_for_code(
+                                "validation_error", "Check OAuth client settings, vault and provider endpoints."
+                            ), request_id)
+                            return
+                        # A cross-origin 303 after a form POST is blocked by
+                        # form-action 'self'. Keep the policy and use an explicit link.
+                        page_nonce = ui.nonce()
+                        self._html(200, ui.consent_page(page_nonce, connector_id, location, scopes),
+                                   request_id, page_nonce, extra_headers={"Set-Cookie": cookie})
+                        return
                     self._redirect(
                         self._start_oauth(connector_id, db_path, home),
                         request_id,
@@ -2648,7 +2720,12 @@ def _make_handler(
                         )
                     )
                 elif action == "disconnect":
-                    connectors.disconnect(conn, connector_id, home=home)
+                    if hosted and connectors.get_connector(connector_id).auth == "oauth2":
+                        with oauth.connector_lock(home, connector_id):
+                            hosted.invalidate(connector_id)
+                            connectors.disconnect(conn, connector_id, home=home)
+                    else:
+                        connectors.disconnect(conn, connector_id, home=home)
                     flash_cookie = (
                         "{}={}:{}; Path=/ui; Max-Age=30; "
                         "HttpOnly; SameSite=Strict".format(

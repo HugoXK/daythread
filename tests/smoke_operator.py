@@ -11,8 +11,10 @@ import socket
 import subprocess
 import tempfile
 from pathlib import Path
+from unittest import mock
+from urllib.parse import parse_qs, urlparse
 
-from daythread import commitments, ledger, runtime, tasks
+from daythread import commitments, ledger, oauth, runtime, tasks
 from daythread.db import connect, init_db, set_setting
 from daythread.server import ApiServer
 from tests.test_models import _CapabilityServer
@@ -32,10 +34,12 @@ def main():
         key = secrets.token_hex(32)
         password = secrets.token_urlsafe(23)
         os.environ["DAYTHREAD_UI_PROXY_KEY"] = key
-        server = ApiServer(home, db, port=0).start()
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
+        base = f"https://127.0.0.1:{port}"
+        os.environ["DAYTHREAD_UI_ORIGIN"] = base
+        server = ApiServer(home, db, port=0).start()
         subprocess.run(
             [
                 "openssl",
@@ -89,7 +93,6 @@ def main():
                 executable_path=os.environ.get("CHROMIUM_BIN", "/usr/bin/chromium")
             )
             anon = browser.new_context(ignore_https_errors=True)
-            base = f"https://127.0.0.1:{port}"
             for path, expected in [
                 ("/ui", 401),
                 ("/ui-sw.js", 401),
@@ -102,7 +105,7 @@ def main():
             print("Anonymous UI + POST refused, API and unrelated paths isolated")
             context = browser.new_context(
                 ignore_https_errors=True,
-                http_credentials={"username": "operator", "password": password},
+                http_credentials={"username": "operator", "password": password, "origin": base},
                 viewport={"width": 390, "height": 844},
             )
             page = context.new_page()
@@ -255,6 +258,52 @@ def main():
             assert sorted(t["title"] for t in tasks.list_tasks(c)) == sorted(["写测试", "检查结果"])
             for run in runtime.list_runs(c):
                 assert ledger.verify_run(c, run["id"])[0]
+            # Simulate only the provider. The proxy, redirect, cookie, PKCE,
+            # callback handler and encrypted grant storage all run normally.
+            set_setting(c, "oauth.google.client_id", "smoke-client")
+            page.goto(base + "/ui/connections")
+            card = page.locator('[data-connector="google.calendar"]')
+            callback = base + "/ui/oauth/callback/google.calendar"
+            assert callback in card.inner_text()
+            assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+
+            def consent(route):
+                params = parse_qs(urlparse(route.request.url).query)
+                assert params["redirect_uri"] == [callback]
+                assert params["code_challenge_method"] == ["S256"]
+                link = callback + "?code=sample-grant&amp;state=" + params["state"][0]
+                route.fulfill(content_type="text/html", body=f'<a href="{link}">Grant</a>')
+
+            page.route("https://accounts.google.com/**", consent)
+            with mock.patch("daythread.oauth.net.fetch", return_value=b'{"access_token":"sample-access"}') as exchange:
+                card.locator('button:text-is("Authorize in browser")').click()
+                page.click('a:text-is("Continue to provider")')
+                page.click('a:text-is("Grant")')
+                page.wait_for_url(base + "/ui/connections")
+                page.wait_for_selector("text=Choose Sync now to import items")
+                exchange.assert_called_once()
+            assert oauth.TokenStore(c, home).load("google.calendar")["access_token"] == "sample-access"
+            assert "sample-access" not in page.content()
+            calendar_response = (
+                b'{"items":[{"id":"external-1","summary":"Imported review",'
+                b'"start":{"date":"2031-06-08"},"end":{"date":"2031-06-09"}}]}'
+            )
+            with mock.patch("daythread.connectors.net.fetch", return_value=calendar_response) as sync:
+                card.locator('button:text-is("Sync now")').click()
+                page.wait_for_selector("[data-sync-notice]")
+                sync.assert_called_once()
+                request = sync.call_args.args[0]
+                assert request.get_header("Authorization") == "Bearer sample-access"
+                assert urlparse(request.full_url).hostname == "www.googleapis.com"
+            page.goto(base + "/ui/calendar?day=2031-06-08")
+            page.wait_for_selector(".agenda-title:text-is('Imported review')")
+            assert "read only" in page.inner_text(".agenda")
+            page.goto(base + "/ui/connections")
+            card.locator("summary:text-is('Disconnect')").click()
+            card.locator('button:text-is("Clear this connection")').click()
+            page.wait_for_selector("[data-sync-notice]")
+            assert oauth.TokenStore(c, home).load("google.calendar") is None
+            print("Hosted authorization, calendar import and disconnect verified with provider fixture")
             assert not errors, errors
             print("Two plans targeted, approved and rejected via keyboard, ledgers verified")
             browser.close()
