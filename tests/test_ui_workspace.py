@@ -443,6 +443,15 @@ class ConnectionsPageTest(WorkspaceTest):
 
 
 class ConnectionsSyncTest(WorkspaceTest):
+    def test_change_counts_survive_sync_redirect(self):
+        csrf = self.csrf("/ui/connections")
+        self.post("/ui/connectors/mock.gcal", {"csrf": csrf, "action": "connect"})
+        with mock.patch.object(connectors, "sync", return_value={"items": 3, "updated": 2, "removed": 1}):
+            _, headers, _ = self.post("/ui/connectors/mock.gcal", {"csrf": csrf, "action": "sync"})
+        cookie = headers["Set-Cookie"].split(";", 1)[0]
+        _, _, page = self.get("/ui/connections", {"Cookie": cookie})
+        self.assertIn("2 updated, 1 removed", page)
+
     def test_sync_flash_is_one_shot_and_reports_counts(self):
         csrf = self.csrf("/ui/connections")
         self.post("/ui/connectors/mock.gcal", {"csrf": csrf, "action": "connect"})
