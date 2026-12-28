@@ -110,8 +110,9 @@ written.
 | POST | `/ui/facts` | save a normal text fact (`csrf`, `subject_type`, `subject_id`, `predicate`, `value`) |
 | GET | `/ui/facts/{id}` | inspect evidence and obtain the current edit revision |
 | POST | `/ui/facts/{id}` | pin, archive, restore, set importance or edit (`csrf`, `action`). Editing active normal text facts requires `revision`, `predicate` and `value`. Stale edits return 409. |
-| GET | `/ui/connections` | connector status, last sync and errors (loopback) |
-| POST | `/ui/connectors/{id}` | `connect` a mock provider, `authorize` an OAuth provider (303 to its consent URL), or `sync` a connected one (`csrf`, `action`) |
+| GET | `/ui/connections` | connector status, callback URLs, last sync and errors |
+| POST | `/ui/connectors/{id}` | `connect` local or mock sources, `authorize`, `sync` or `disconnect` with `csrf` and `action`. Authorization returns a review page behind the HTTPS proxy, or a 303 to consent on loopback. |
+| GET | `/ui/oauth/callback/{id}` | HTTPS proxy only. Consume the pending PKCE request with its browser cookie and matching state. Redirect to Connections with a short-lived result notice. |
 | GET | `/ui/trust` | safe mode, freezes, flags, budget and backups (loopback) |
 | POST | `/ui/trust` | safe mode, freeze/unfreeze or create a backup (`csrf`, `action`) |
 | POST | `/v1/webhooks/{source}` | signed webhook ingestion |

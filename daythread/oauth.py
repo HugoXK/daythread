@@ -1,5 +1,7 @@
 """OAuth2 authorization-code + PKCE flow with encrypted token storage."""
 
+# Hosted browser authorization returns consent to the authenticated HTTPS workspace.
+
 from __future__ import annotations
 
 import base64
@@ -1060,6 +1062,15 @@ def authorize(
     token = exchange_code(
         config, str(result["code"]), verifier, server.redirect_uri, opener, conn=conn
     )
+    return save_grant(conn, home, connector_id, config, token)
+
+
+def save_grant(conn, home: Path, connector_id: str, config: OAuthConfig,
+               token: Dict[str, Any]) -> Dict[str, Any]:
+    """Use the same binding, vault, connector version and audit path for both callbacks."""
+    from .connectors import get_connector
+
+    spec = get_connector(connector_id)
     token = TokenStore(conn, home).save(
         connector_id, token, requested_binding=config.token_binding
     )
@@ -1071,7 +1082,7 @@ def authorize(
         (
             connector_id,
             spec.version,
-            json.dumps(chosen),
+            json.dumps(config.scopes),
             datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
             token["token_version"],
         ),

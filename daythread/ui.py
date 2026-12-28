@@ -4348,6 +4348,8 @@ def _connector_card(
             + '<p class="authorize-hint">{hint} Daythread reads it in place, '
             "opens no socket, and stores items only after you connect.</p>"
         ).format(id=esc(connector_id), hint=hint)
+    elif item.get("callback") == "":
+        action = '<p class="authorize-hint">Set DAYTHREAD_UI_ORIGIN on the server to enable browser login.</p>'
     elif _oauth_ready(conn, oauth_provider):
         action = (
             _connector_form(connector_id, csrf, "authorize", "Authorize in browser")
@@ -4376,9 +4378,15 @@ def _connector_card(
             key=esc(config_key),
             setup=esc(_CONNECTOR_SETUP.get(oauth_provider, "an OAuth client")),
         )
+    if auth == "oauth2" and item.get("callback"):
+        action += (
+            '<p class="authorize-hint">Register this callback URL with the provider</p>'
+            '<div class="cli"><code id="callback-{id}">{url}</code>'
+            '<button class="mini" type="button" data-copy="callback-{id}">Copy</button></div>'
+        ).format(id=esc(connector_id), url=esc(item["callback"]))
     secondary = ""
     if status == "connected" or error:
-        if auth == "oauth2" and _oauth_ready(conn, oauth_provider):
+        if auth == "oauth2" and item.get("callback") != "" and _oauth_ready(conn, oauth_provider):
             secondary += _connector_form(
                 connector_id, csrf, "authorize", "Re-authorize"
             )
@@ -4456,14 +4464,31 @@ def _connector_section(
     )
 
 
+def consent_page(page_nonce: str, connector_id: str, location: str, scopes: List[str]) -> str:
+    body = (
+        '<header class="page-head"><h1>Review requested access</h1></header>'
+        '<section class="panel"><h2>{}</h2>'
+        '<p>Continue in this browser within five minutes. The provider will ask you to sign in '
+        'and approve these permissions.</p><ul>{}</ul>'
+        '<a class="head-link" href="{}" rel="noreferrer">Continue to provider</a> '
+        '<a href="/ui/connections">Back to Connections</a></section>'
+    ).format(esc(connector_id), "".join("<li>{}</li>".format(esc(scope)) for scope in scopes), esc(location))
+    return _shell("Review requested access", page_nonce, body, {}, "")
+
+
 def connections_page(
     conn,
     csrf: str,
     page_nonce: str,
     embed_token: Optional[str] = None,
     notice: Optional[Dict[str, Any]] = None,
+    callback_base: Optional[str] = None,
 ) -> str:
     items = connectors_module.list_connectors(conn)
+    if callback_base is not None:
+        for item in items:
+            if item.get("auth") == "oauth2":
+                item["callback"] = callback_base + item["id"] if callback_base else ""
     stored = {
         str(row["connector"]): int(row["n"])
         for row in conn.execute(
@@ -4598,6 +4623,21 @@ def connections_page(
                 inserted=int(notice.get("inserted") or 0),
                 items=int(notice.get("items") or 0),
                 extra=esc(extra),
+            )
+        elif kind == "granted":
+            notice_html = '<p class="conn-notice" role="status">Connected {}. Choose Sync now to import items.</p>'.format(
+                esc(name)
+            )
+        elif kind in ("expired", "changed", "denied", "paused", "failed"):
+            reason = {
+                "expired": "The authorization expired.",
+                "changed": "Provider settings changed.",
+                "denied": "Access was not granted.",
+                "paused": "Authorization is paused. Check Trust.",
+                "failed": "Check the client settings and network policy.",
+            }[kind]
+            notice_html = '<p class="conn-error" role="alert">{} · {} Start authorization again.</p>'.format(
+                esc(name), reason
             )
         elif kind == "disconnect":
             notice_html = (
