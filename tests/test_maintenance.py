@@ -83,7 +83,7 @@ class MaintenanceTest(unittest.TestCase):
 
     def test_prune_removes_old_operational_rows_but_keeps_pending(self):
         removed = maintenance.prune(
-            self.conn, older_than_days=30, keep_recent_runs=0
+            self.conn, older_than_days=30, keep_recent_runs=0, now=datetime.fromisoformat(NOW)
         )
         self.assertGreater(removed["events"], 0)
         self.assertEqual(

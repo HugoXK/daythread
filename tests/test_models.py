@@ -125,7 +125,7 @@ class _CapabilityHandler(BaseHTTPRequestHandler):
                 return
             self._send(self.server.show_payload)
             return
-        if self.path == "/chat/completions":
+        if self.path == "/v1/chat/completions":
             self.server.chat_bodies.append(payload)
             self._send(
                 {
@@ -1325,7 +1325,7 @@ class _LocalRuntimeHandler(BaseHTTPRequestHandler):
             if server.pull_digest is not None:
                 payload["digest"] = server.pull_digest
             self._json(payload)
-        elif self.path == "/chat/completions":
+        elif self.path == "/v1/chat/completions":
             payload = json.loads(body.decode("utf-8"))
             server.chat_bodies.append(payload)
             if server.stream:

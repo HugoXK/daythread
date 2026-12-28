@@ -4739,6 +4739,7 @@ EXTERNAL_COMPENSATION_PREFIXES = ("connector.", "mcp.")
 # local tier so a new recipe kind cannot slip through as ``allow``.
 RECIPE_RISK = {
     "file.write": "write",
+    "calendar.restore": "write",
     "row.delete": "write",
     "row.update": "write",
     "facts.delete": "write",
@@ -4813,6 +4814,10 @@ def _recipe_matches_step_undo(
     if not isinstance(own, dict) or own.get("kind") != recipe.get("kind"):
         return False
     kind = str(recipe.get("kind"))
+    if kind == "calendar.restore":
+        return recipe == own
+    if recipe.get("expected") != own.get("expected"):
+        return False
     if kind == "file.write":
         if _normalise_recipe_path(recipe.get("path")) != _normalise_recipe_path(
             own.get("path")

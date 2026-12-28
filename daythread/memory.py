@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import json
 import math
 import os
 import re
@@ -485,7 +486,6 @@ def edit_fact(
     if taint is not None:
         metadata = dict(metadata) if metadata is not None else dict(before.get("metadata") or {})
         metadata["taint"] = taint
-
     updates = []
     params: List[Any] = []
     if value is not None:
@@ -521,28 +521,28 @@ def edit_fact(
         updates.append("metadata = ?")
         params.append(canonical(metadata))
 
-    event = append_event(
-        conn,
-        source="user",
-        kind="fact.updated",
-        payload={"fact_id": fact_id, "fields": [item.split(" = ")[0] for item in updates]},
-        taint=taint or (metadata or before.get("metadata") or {}).get("taint", "trusted"),
-    )
-    now = utc_now()
-    updates.append("updated_at = ?")
-    params.append(now)
-    provenance = list(before["provenance"]) + [event["id"]]
-    updates.append("provenance = ?")
-    params.append(canonical(provenance))
-    params.append(fact_id)
-    conn.execute(
-        "UPDATE facts SET {} WHERE id = ?".format(", ".join(updates)), params
-    )
-    syncops.record_row(conn, "facts", fact_id, "update", previous=before)
-    conn.commit()
-    after = get_fact(conn, fact_id)
-    _append_history(conn, fact_id, event["id"], "update", before, after)
-    conn.commit()
+    with event_append_lock(), transaction(conn):
+        event = append_event(
+            conn,
+            source="user",
+            kind="fact.updated",
+            commit=False,
+            payload={"fact_id": fact_id, "fields": [item.split(" = ")[0] for item in updates]},
+            taint=taint or (metadata or before.get("metadata") or {}).get("taint", "trusted"),
+        )
+        now = utc_now()
+        updates.append("updated_at = ?")
+        params.append(now)
+        provenance = list(before["provenance"]) + [event["id"]]
+        updates.append("provenance = ?")
+        params.append(canonical(provenance))
+        params.append(fact_id)
+        conn.execute(
+            "UPDATE facts SET {} WHERE id = ?".format(", ".join(updates)), params
+        )
+        syncops.record_row(conn, "facts", fact_id, "update", previous=before)
+        after = get_fact(conn, fact_id)
+        _append_history(conn, fact_id, event["id"], "update", before, after)
     return after
 
 
@@ -2863,3 +2863,9 @@ def _event_value(value: Any, sensitivity: str) -> Any:
     if sensitivity in ("secret", "health"):
         return "[redacted: sensitivity={}]".format(sensitivity)
     return value
+
+
+def fact_revision(fact: Dict[str, Any]) -> str:
+    """Use the API representation, including provenance for same-second edits."""
+    encoded = json.dumps(fact, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()

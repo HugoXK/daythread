@@ -838,6 +838,13 @@ class CommitmentTest(unittest.TestCase):
                 self.conn, commitment["id"], now=self.now + timedelta(days=2)
             )
 
+    def test_dedupe_never_silently_changes_direction_or_sensitivity(self):
+        self._proposal()
+        with self.assertRaises(ValidationError):
+            self._proposal(direction="inbound")
+        with self.assertRaises(ValidationError):
+            self._proposal(sensitivity="secret")
+
     def test_duplicate_proposal_is_idempotent(self):
         first = self._proposal()
         second = self._proposal()

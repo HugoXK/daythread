@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import shlex
 import sqlite3
 import tempfile
@@ -353,6 +354,19 @@ class CliTest(unittest.TestCase):
         link.symlink_to(real, target_is_directory=True)
         code, out, err = run_cli(["--home", str(link), "fact", "list"])
         self.assertEqual(code, 0, err)
+
+    def test_service_startup_omits_credentials(self):
+        for factory, command in (("daythread.cli.ApiServer", ["serve"]),
+                                 ("daythread.relay.RelayServer", ["relay", "serve"])):
+            with mock.patch(factory) as server, mock.patch.dict(
+                os.environ, {"DAYTHREAD_RELAY_TOKEN": "private-test-value"}
+            ):
+                server.return_value.token = "private-test-value"
+                server.return_value.serve_forever.side_effect = KeyboardInterrupt
+                code, out, err = run_cli(["--home", self.home, *command])
+                self.assertEqual(code, 0, err)
+                server.return_value.serve_forever.assert_called_once()
+                self.assertNotIn("private-test-value", out + err)
 
     def test_serve_and_ui_accept_real_home(self):
         real = Path(self.home) / "real-home"

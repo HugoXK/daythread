@@ -108,6 +108,11 @@ def propose(
         (description, counterparty, stored_due),
     ).fetchone()
     if existing:
+        if existing["direction"] != direction or existing["sensitivity"] != sensitivity:
+            raise ValidationError(
+                "A different commitment already uses this description, counterparty "
+                "and date. Change the description or date to distinguish it."
+            )
         return _row(existing)
 
     commitment_id = uuid4().hex

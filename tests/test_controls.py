@@ -567,6 +567,13 @@ class AutoFreezeBannerTest(ControlsCase):
         self.assertNotIn("auto_freeze:breaker_storm", page)
         self.assertNotIn("dismiss", page.lower())
 
+    def test_auth_failure_banner_explains_recovery(self):
+        for _ in range(5):
+            controls.record_auth_failure(self.conn, "api", "unauthorized")
+        page = self._page()
+        self.assertIn("5 failures in 300 s", page)
+        self.assertIn("Check API credentials and proxy access logs", page)
+
     def test_auto_banner_without_audit_detail_falls_back_to_the_fixed_label(self):
         self.conn.execute(
             "INSERT INTO freezes(id, scope, reason, created_at) VALUES(?, ?, ?, ?)",
