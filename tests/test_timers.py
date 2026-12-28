@@ -645,7 +645,8 @@ class InboxTest(Base):
         items = inbox.collect(self.conn)
         task_items = [item for item in items if item["kind"] == "human_task"]
         self.assertEqual(len(task_items), 1)
-        self.assertEqual(task_items[0]["cta"], "Answer in dt")
+        self.assertEqual(task_items[0]["cta"], "Answer")
+        self.assertEqual(task_items[0]["href"], "/ui/questions/" + task_items[0]["id"])
         view = ui.today_view(self.conn)
         self.assertEqual(view["inbox_counts"]["human_task"], 1)
 

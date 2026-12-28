@@ -57,6 +57,7 @@ from . import (
     timers,
     tools,
     ui,
+    ui_answers,
     webhook,
 )
 from .db import connect, get_setting, init_db, is_initialized, transaction, utc_now
@@ -677,6 +678,9 @@ def _make_handler(
                     return
                 if path.startswith("/ui/facts/") and method == "POST":
                     self._handle_ui_fact(path, conn, request_id)
+                    return
+                if path.startswith("/ui/questions/") and method in ("GET", "POST"):
+                    self._handle_ui_question(path, method, conn, request_id)
                     return
                 if path == "/ui/inbox" and method == "GET":
                     if not _ui_enabled(conn):
@@ -2068,6 +2072,50 @@ def _make_handler(
                 self._problem_page(coerce_error(exc), request_id)
                 return
             self._html(200, document, request_id, page_nonce)
+
+        def _handle_ui_question(self, path, method, conn, request_id):
+            match = re.fullmatch(r"/ui/questions/([0-9a-f]{32})", path)
+            if not _ui_enabled(conn) or not match:
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = None
+            if method == "POST":
+                form = self._ui_form(request_id)
+                if form is None:
+                    return
+            error = ""
+            try:
+                task = human.get(conn, match.group(1))
+                run = timers.get_run_row(conn, task["run_id"])
+                if form is not None:
+                    if task["status"] != human.PENDING or not ui_answers.waiting(task, run):
+                        raise error_for_code("conflict", "This question is no longer waiting for an answer.")
+                    if task["assignee"] not in ("user", "any"):
+                        raise error_for_code("policy_denied", "Only the assigned operator can answer.")
+                    try:
+                        response = ui_answers.parse(task["schema"], form)
+                        answer = human.answer(conn, task["id"], response, actor="user")
+                    except ValidationError as exc:
+                        error = str(exc)
+                    else:
+                        if answer["due"]:
+                            try:
+                                timers.wake_run(conn, home, task["run_id"])
+                            except DaythreadError as exc:
+                                # A scheduler can claim this due run between commit and wake.
+                                if exc.code != "conflict":
+                                    raise
+                        self._redirect(path, request_id)
+                        return
+            except DaythreadError as exc:
+                self._problem_page(exc, request_id)
+                return
+            nonce = ui.nonce()
+            self._html(
+                400 if error else 200,
+                ui_answers.page(task, run, ui.csrf_token(csrf_secret, token), nonce, form, error),
+                request_id, nonce,
+            )
 
         def _handle_ui_conflict(self, path: str, conn, request_id: str) -> None:
             if not _ui_enabled(conn):

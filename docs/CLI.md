@@ -1695,6 +1695,12 @@ once. The `run.woken` step records `late_by_seconds` when the tick ran after
 does not lose the wait. A wake whose clock is behind the run's last write is
 recorded as `run.clock_anomaly` rather than trusted silently.
 
+In the browser, open **Inbox → Questions** or follow the question from a
+waiting run. Choose values for boolean and enum fields, enter text or numbers,
+and use JSON for nested fields or free-form objects. Leave optional fields
+blank to omit them. Saving the answer resumes only the associated run.
+The receipt shows the current run status without displaying the saved answer.
+
 An answer is untrusted input. `dt human answer` validates the response against
 the task's schema (type, `enum`, `minLength`/`maxLength`,
 `minimum`/`maximum`, `required`, `items`, depth ≤ 8, ≤ 64 KiB); a key the schema
