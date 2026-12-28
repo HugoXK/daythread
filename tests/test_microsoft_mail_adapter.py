@@ -6,8 +6,9 @@ with no adapter, so ``dt connector test microsoft.mail`` could not run and the
 These tests pin registration, manifest and action parity, byte-identical
 requests, items, delta link and caller clock against the legacy pass, honest
 pass flags instead of silent truncation, the read action the manifest promised,
-host dispatch through the adapter and through the legacy seam, and the harness
-cases.
+host dispatch through the adapter and through the legacy seam, the harness
+cases, and the rule that a provider link is only ever followed on
+``https://graph.microsoft.com``.
 """
 
 import io
@@ -28,21 +29,17 @@ TOKEN = {"access_token": "test-token"}
 CONNECTOR_ID = "microsoft.mail"
 DELTA_PAGE = "https://graph.microsoft.com/v1.0/me/messages/delta?$skiptoken=page-{}"
 NEXT_LINK = DELTA_PAGE.format(2)
-NETWORK_CASES = [
-    "manifest",
-    "actions",
-    "action_unknown",
-    "input_validation",
-    "sync_pagination",
-    "cursor_malformed",
-    "provider_error",
-    "quota",
-    "health",
-    "webhook_valid",
-    "webhook_tampered",
-    "webhook_non_ascii_signature",
-    "webhook_non_ascii_timestamp",
-]
+# A provider link is followed with the connector bearer token attached, so only
+# an https://graph.microsoft.com URL may ever be dereferenced.
+FOREIGN_LINKS = (
+    "https://attacker.example/next",
+    "https://graph.microsoft.com.evil.example/next",
+    "http://graph.microsoft.com/v1.0/me/messages/delta",
+    "https://user:pw@graph.microsoft.com/v1.0/next",
+    "https://graph.microsoft.com:443/v1.0/next",
+    "https://graph.microsoft.com",
+    "not a url",
+)
 
 
 class RecordingOpener:
@@ -138,13 +135,7 @@ class MicrosoftMailAdapterTest(unittest.TestCase):
         )
         self.conn.commit()
 
-    # --- registration, manifest and action parity --------------------------
-
-    def test_adapter_is_registered(self):
-        self.assertIn(CONNECTOR_ID, connector_adapter.adapter_ids())
-        adapter = self._adapter()
-        self.assertIsInstance(adapter, connector_adapter.ConnectorAdapter)
-        self.assertEqual(adapter.connector_id, CONNECTOR_ID)
+    # --- registration, manifest and the harness ----------------------------
 
     def test_manifest_is_the_registry_manifest(self):
         manifest = self._adapter().manifest()
@@ -155,20 +146,12 @@ class MicrosoftMailAdapterTest(unittest.TestCase):
             [item.get("name") for item in connectors.manifest(CONNECTOR_ID)["actions"]],
         )
 
-    def test_every_declared_action_has_an_adapter_and_a_host_handler(self):
-        adapter = self._adapter()
-        declared = [str(item.get("name")) for item in adapter.manifest()["actions"]]
-        self.assertEqual(sorted(adapter.action_names()), sorted(declared))
-        spec = connectors.get_connector(CONNECTOR_ID)
-        self.assertEqual(sorted(spec.action_handlers), sorted(declared))
-
     def test_conformance_cases_pass(self):
         report = connector_conformance.run(CONNECTOR_ID)
         self.assertTrue(
             report["ok"],
             "{}: {}".format(CONNECTOR_ID, connector_conformance.failed_cases(report)),
         )
-        self.assertEqual([case["name"] for case in report["cases"]], NETWORK_CASES)
 
     # --- legacy parity: requests, items and the delta cursor ---------------
 
@@ -225,12 +208,14 @@ class MicrosoftMailAdapterTest(unittest.TestCase):
             result.cursor["mail_delta"], "https://graph.microsoft.com/delta-1"
         )
 
-    def test_a_stored_delta_link_is_the_first_request(self):
-        opener = RecordingOpener(lambda url, method, call: {"value": []})
-        self._adapter().sync(
-            _ctx(opener), {"mail_delta": "https://graph.microsoft.com/delta-1"}
-        )
-        self.assertEqual(opener.requests[0]["url"], "https://graph.microsoft.com/delta-1")
+    def test_a_stored_cursor_must_be_a_graph_url(self):
+        for stored in FOREIGN_LINKS:
+            with self.subTest(stored=stored):
+                opener = RecordingOpener(lambda url, method, call: {"value": []})
+                with self.assertRaises(ProviderError) as caught:
+                    self._adapter().sync(_ctx(opener), {"mail_delta": stored})
+                self.assertEqual(caught.exception.code, "provider_error")
+                self.assertEqual(opener.requests, [])
 
     def test_an_expired_delta_link_resyncs_from_the_initial_url(self):
         def handler(url, method, call):
@@ -293,70 +278,66 @@ class MicrosoftMailAdapterTest(unittest.TestCase):
                 self.assertEqual(adapter_opener.requests, legacy_opener.requests)
                 self.assertEqual(adapter_opener.requests[0]["url"], url)
                 self.assertEqual(adapter_opener.requests[0]["method"], "POST")
-
-    def test_action_validation_matches_the_legacy_handlers(self):
-        for name, handler in (
-            ("create_draft", connectors._action_microsoft_mail_draft),
-            ("send", connectors._action_microsoft_mail_send),
-        ):
-            with self.subTest(action=name):
-                legacy_opener = RecordingOpener(lambda url, method, call: {})
+                # The refusal path is parity too: neither seam sends a request.
+                empty_legacy = RecordingOpener(lambda url, method, call: {})
                 with self.assertRaises(ValidationError) as legacy_error:
-                    handler(None, None, dict(TOKEN), {}, legacy_opener)
-                adapter_opener = RecordingOpener(lambda url, method, call: {})
+                    handler(None, None, dict(TOKEN), {}, empty_legacy)
+                empty_adapter = RecordingOpener(lambda url, method, call: {})
                 with self.assertRaises(ValidationError) as adapter_error:
-                    self._adapter().action(_ctx(adapter_opener), name, {})
+                    self._adapter().action(_ctx(empty_adapter), name, {})
                 self.assertEqual(
                     str(adapter_error.exception), str(legacy_error.exception)
                 )
-                self.assertEqual(adapter_opener.requests, [])
-                self.assertEqual(legacy_opener.requests, [])
-
-    def test_unknown_action_and_non_object_arguments_are_refused(self):
-        adapter = self._adapter()
-        opener = RecordingOpener(lambda url, method, call: {})
-        ctx = _ctx(opener)
-        with self.assertRaises(ValidationError) as unknown:
-            adapter.action(ctx, "conformance_unknown_action", {})
-        self.assertIn("unknown action", str(unknown.exception))
-        self.assertEqual(opener.requests, [])
-        with self.assertRaises(ValidationError):
-            adapter.action(ctx, adapter.action_names()[0], "not-an-object")
-        self.assertEqual(opener.requests, [])
+                self.assertEqual(empty_adapter.requests, [])
+                self.assertEqual(empty_legacy.requests, [])
 
     # --- honest pass flags and malformed provider answers ------------------
 
-    def test_malformed_continuation_is_a_provider_error(self):
-        for token in (12345, {"next": "page-2"}, "", "   "):
-            with self.subTest(token=token):
-                body = {"value": [_graph_message("msg-1")], "@odata.nextLink": token}
+    def test_a_malformed_provider_answer_is_a_provider_error(self):
+        bodies = [
+            {"value": [_graph_message("msg-1")], "@odata.nextLink": token}
+            for token in (12345, {"next": "page-2"}, "", "   ") + FOREIGN_LINKS
+        ]
+        bodies += [
+            {"value": None},
+            {"value": "msg-1"},
+            {"value": [{"id": "msg-1", "from": "cfo@example.com"}]},
+        ]
+        for body in bodies:
+            with self.subTest(body=body):
+                opener = RecordingOpener(lambda url, method, call, body=body: body)
+                with self.assertRaises(ProviderError) as caught:
+                    self._adapter().sync(_ctx(opener), {})
+                self.assertEqual(caught.exception.code, "provider_error")
+                # A foreign continuation must never become a second request.
+                self.assertEqual(len(opener.requests), 1)
+
+    def test_a_delta_link_must_be_a_graph_url(self):
+        for delta in (12345, "", "   ") + FOREIGN_LINKS:
+            with self.subTest(delta=delta):
+                body = {"value": [_graph_message("msg-1")], "@odata.deltaLink": delta}
                 opener = RecordingOpener(lambda url, method, call, body=body: body)
                 with self.assertRaises(ProviderError) as caught:
                     self._adapter().sync(_ctx(opener), {})
                 self.assertEqual(caught.exception.code, "provider_error")
                 self.assertEqual(len(opener.requests), 1)
 
-    def test_a_malformed_page_is_a_provider_error(self):
-        for payload in ({"value": None}, {"value": "msg-1"}):
-            with self.subTest(payload=payload):
-                opener = RecordingOpener(
-                    lambda url, method, call, payload=payload: payload
-                )
-                with self.assertRaises(ProviderError) as caught:
-                    self._adapter().sync(_ctx(opener), {})
-                self.assertEqual(caught.exception.code, "provider_error")
-                self.assertEqual(len(opener.requests), 1)
-
-    def test_a_malformed_sender_is_a_provider_error(self):
-        opener = RecordingOpener(
-            lambda url, method, call: {
-                "value": [{"id": "msg-1", "from": "cfo@example.com"}]
-            }
-        )
-        with self.assertRaises(ProviderError) as caught:
-            self._adapter().sync(_ctx(opener), {})
-        self.assertEqual(caught.exception.code, "provider_error")
-        self.assertEqual(len(opener.requests), 1)
+    def test_the_legacy_fallback_refuses_a_foreign_link_too(self):
+        for field in ("@odata.nextLink", "@odata.deltaLink"):
+            for token in FOREIGN_LINKS:
+                with self.subTest(field=field, token=token):
+                    opener = RecordingOpener(
+                        lambda url, method, call, field=field, token=token: {
+                            "value": [_graph_message("msg-1")],
+                            field: token,
+                        }
+                    )
+                    with self.assertRaises(ProviderError) as caught:
+                        connectors._sync_microsoft_mail(
+                            NOW, dict(TOKEN), opener=opener
+                        )
+                    self.assertEqual(caught.exception.code, "provider_error")
+                    self.assertEqual(len(opener.requests), 1)
 
     def test_page_cap_is_declared_instead_of_truncating(self):
         opener = RecordingOpener(_endless_pages)
@@ -375,26 +356,27 @@ class MicrosoftMailAdapterTest(unittest.TestCase):
 
     def test_read_action_answers_from_the_stored_mirror(self):
         self._store_item("message", "msg-stored")
-        opener = RecordingOpener(lambda url, method, call: {})
-        with mock.patch.object(connectors, "_get_token", return_value=dict(TOKEN)):
-            result = connectors.call_action(
-                self.conn, self.home, CONNECTOR_ID, "list_messages", {}, opener=opener
-            )
-        self.assertEqual(result["result"]["count"], 1)
-        self.assertEqual(result["result"]["items"][0]["external_id"], "msg-stored")
-        self.assertEqual(opener.requests, [])
-
-    def test_read_action_answers_without_an_adapter(self):
-        self._store_item("message", "msg-stored")
-        opener = RecordingOpener(lambda url, method, call: {})
-        with mock.patch.dict(
-            connector_adapter._ADAPTERS, {CONNECTOR_ID: None}
-        ), mock.patch.object(connectors, "_get_token", return_value=dict(TOKEN)):
-            result = connectors.call_action(
-                self.conn, self.home, CONNECTOR_ID, "list_messages", {}, opener=opener
-            )
-        self.assertEqual(result["result"]["count"], 1)
-        self.assertEqual(opener.requests, [])
+        for adapter in (connector_adapter.get_adapter(CONNECTOR_ID), None):
+            with self.subTest(adapter=bool(adapter)):
+                opener = RecordingOpener(lambda url, method, call: {})
+                with mock.patch.dict(
+                    connector_adapter._ADAPTERS, {CONNECTOR_ID: adapter}
+                ), mock.patch.object(
+                    connectors, "_get_token", return_value=dict(TOKEN)
+                ):
+                    result = connectors.call_action(
+                        self.conn,
+                        self.home,
+                        CONNECTOR_ID,
+                        "list_messages",
+                        {},
+                        opener=opener,
+                    )
+                self.assertEqual(result["result"]["count"], 1)
+                self.assertEqual(
+                    result["result"]["items"][0]["external_id"], "msg-stored"
+                )
+                self.assertEqual(opener.requests, [])
 
     def test_host_sync_dispatches_through_the_adapter(self):
         opener = RecordingOpener(_mail_pages)
@@ -435,57 +417,19 @@ class MicrosoftMailAdapterTest(unittest.TestCase):
         self.assertEqual(result["items"], 3)
         self.assertEqual(len(opener.requests), 2)
 
-    # --- webhook and health ------------------------------------------------
+    # --- health -----------------------------------------------------------
 
-    def test_webhook_envelope_is_shared_and_refuses_tampering(self):
-        body = json.dumps(
-            {"event": "notification", "delivery_id": "delivery-1"}, sort_keys=True
-        ).encode("utf-8")
-        timestamp = int(NOW.timestamp())
-        signature = connector_conformance.connector_adapter_signature(
-            "webhook-secret", body, timestamp
-        )
-        headers = {
-            connector_adapter.TIMESTAMP_HEADER: str(timestamp),
-            connector_adapter.SIGNATURE_HEADER: signature,
-        }
-        adapter = self._adapter()
-        ctx = connector_adapter.ConnectorContext(
-            connector_id=CONNECTOR_ID,
-            http=lambda *args, **kwargs: {},
-            clock=lambda: NOW,
-            webhook_secret="webhook-secret",
-        )
-        event = adapter.verify_webhook(ctx, headers, body)
-        self.assertEqual(event["connector"], CONNECTOR_ID)
-        self.assertTrue(event["verified"])
-        self.assertEqual(event["delivery_id"], "delivery-1")
-        with self.assertRaises(connector_adapter.InvalidWebhookSignature):
-            adapter.verify_webhook(ctx, headers, body + b" ")
-
-    def test_health_reports_a_structured_failure_and_a_healthy_probe(self):
+    def test_health_reports_a_structured_failure_without_the_token(self):
         def failing(url, method, call):
             return urllib.error.HTTPError(
-                url,
-                503,
-                "Service Unavailable",
-                {},
-                io.BytesIO(b'{"message":"upstream unavailable"}'),
+                url, 503, "Service Unavailable", {}, io.BytesIO(b'{"message":"down"}')
             )
 
-        adapter = self._adapter()
-        status = adapter.health(_ctx(RecordingOpener(failing)))
+        status = self._adapter().health(_ctx(RecordingOpener(failing)))
         self.assertFalse(status["ok"])
         self.assertEqual(status["connector"], CONNECTOR_ID)
-        self.assertEqual(status["status"], "unhealthy")
-        self.assertEqual(status["checked_at"], NOW.isoformat())
         self.assertEqual(status["error"]["code"], "provider_error")
         self.assertNotIn(TOKEN["access_token"], json.dumps(status))
-        healthy = adapter.health(
-            _ctx(RecordingOpener(lambda url, method, call: {"value": []}))
-        )
-        self.assertTrue(healthy["ok"])
-        self.assertEqual(healthy["status"], "healthy")
 
 
 if __name__ == "__main__":

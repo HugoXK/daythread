@@ -154,6 +154,34 @@ def _quote_param(value: Any, safe: str = "/") -> str:
     return quote(str(value), safe=safe)
 
 
+def _graph_url(value: Any) -> str:
+    """A provider URL on ``https://graph.microsoft.com``, else ``provider_error``.
+
+    Graph's ``@odata.nextLink`` and ``@odata.deltaLink`` are provider-controlled
+    text, and ``_http_json`` attaches the connector bearer token to whatever URL
+    it is given. A foreign host, an ``http://`` link, a link carrying userinfo or
+    a port, and a value that is not a URL at all are refused instead of
+    dereferenced — the rule ``_github_next_url`` already applies to GitHub's
+    ``Link`` header.
+    """
+    text = value.strip() if isinstance(value, str) else ""
+    try:
+        parsed = urlparse(text)
+    except ValueError:
+        parsed = None
+    if (
+        not text
+        or parsed is None
+        or parsed.scheme != "https"
+        or parsed.netloc != "graph.microsoft.com"
+        or not parsed.path.startswith("/")
+    ):
+        raise ProviderError(
+            "refusing a provider url that is not an https://graph.microsoft.com link"
+        )
+    return text
+
+
 def _spend_governed_slot() -> Optional[Dict[str, Any]]:
     """Spend one slot of the bound lease, if any.
 
@@ -655,7 +683,8 @@ def _sync_microsoft_mail(
         "&$select=id,from,subject,bodyPreview,receivedDateTime"
     )
     items = []
-    next_url = state.get("mail_delta") or initial
+    stored = state.get("mail_delta")
+    next_url = initial if stored is None else _graph_url(stored)
     try:
         for _ in range(MAX_PAGES):
             data = _http_json(next_url, token, opener)
@@ -679,11 +708,12 @@ def _sync_microsoft_mail(
                     }
                 )
             delta = data.get("@odata.deltaLink")
-            if delta:
-                state["mail_delta"] = str(delta)
-            next_url = data.get("@odata.nextLink")
-            if not next_url:
+            if delta is not None:
+                state["mail_delta"] = _graph_url(delta)
+            following = data.get("@odata.nextLink")
+            if following is None:
                 break
+            next_url = _graph_url(following)
     except ProviderError as exc:
         if state.get("mail_delta") and (
             "410" in str(exc) or "resync" in str(exc).lower()

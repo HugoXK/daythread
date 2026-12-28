@@ -300,7 +300,13 @@ network adapter does not copy them per provider:
 
 `connectors._quote_param(value, safe="/")` gives an adapter the host's exact
 `urllib.parse.quote` encoding, so an adapter builds byte-identical URLs without
-importing `urllib` itself. `github.notifications` delegates its webhook
+importing `urllib` itself. `connectors._graph_url(value)` is the Microsoft Graph
+counterpart of `_github_next_url`: `ctx.http` attaches the connector bearer token
+to whatever URL it is given, so an `@odata.nextLink`, an `@odata.deltaLink` or a
+stored delta link is followed only when it is an `https://graph.microsoft.com/…`
+URL, and a foreign host, `http://`, userinfo, a port or a value that is not a URL
+at all is a mapped `provider_error` before any request is made.
+`github.notifications` delegates its webhook
 verification and its health probe to these helpers with unchanged behaviour.
 
 ### Declared caps and the host result

@@ -1112,7 +1112,10 @@ class MicrosoftMailAdapter(ConnectorAdapter):
         items: List[Dict[str, Any]] = []
         pages = 0
         next_cursor: Optional[str] = None
-        url = state.get(self.DELTA_KEY) or self.LIST_URL
+        # A stored link is provider-controlled text too: it is validated before
+        # it becomes a request, exactly like a link in a fresh answer.
+        stored = state.get(self.DELTA_KEY)
+        url = self.LIST_URL if stored is None else host._graph_url(stored)
         while True:
             data = _json_object(ctx.http(url), "microsoft.mail delta page")
             pages += 1
@@ -1130,11 +1133,14 @@ class MicrosoftMailAdapter(ConnectorAdapter):
                     continue
                 items.append(self._item(record, now))
             delta = data.get("@odata.deltaLink")
-            if delta:
-                state[self.DELTA_KEY] = str(delta)
+            if delta is not None:
+                state[self.DELTA_KEY] = host._graph_url(delta)
             following = _continuation(data, "@odata.nextLink", self.connector_id)
             if following is None:
                 break
+            # The bearer token travels with this URL, so a link on any host other
+            # than graph.microsoft.com is a mapped error, never a request.
+            following = host._graph_url(following)
             if pages >= host.MAX_PAGES:
                 next_cursor = following
                 break
