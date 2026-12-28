@@ -7,6 +7,8 @@ It projects a stable, redacted list of pointers and counts; the owning page
 still performs the action.
 """
 
+# Answer cards link directly to the inbox question page; see collect().
+
 from __future__ import annotations
 
 import sqlite3
