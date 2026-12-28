@@ -7,6 +7,8 @@ loads no third-party asset. Mutating requests carry a CSRF token bound to the
 API token, so a cross-site form cannot approve a run.
 """
 
+# Operator workspace actions share this server-rendered shell (see docs/UI.md).
+
 from __future__ import annotations
 
 import hashlib
