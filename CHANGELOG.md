@@ -2,7 +2,27 @@
 
 ## Unreleased
 
-+- Connector adapters (#83, slice D): `mock.gcal`/`mock.gmail` run through the
+- Connector adapters (#83, slice D): `google.gmail` runs through the adapter
+  protocol with the pre-protocol requests, items and caller clock, its
+  `list_messages` action now has a host handler, its listing declares the page
+  cap and the ten-message detail budget instead of reporting a truncated pass as
+  complete, and a malformed provider continuation is a mapped `provider_error`.
+  T2.
+
+- Connector adapters (#83, slice D): the host reports a bound an adapter declares
+  on any connector (`cap_hit`, `cap_reason`, `cap_limit`) instead of dropping it
+  for a non-reconciling spec, `cap_notice` words a page cap provider-neutrally and
+  gains an accurate message-budget sentence, and the UI flash carries the new
+  reason. T2.
+
+- Connector adapters (#83, slice D): the signed-webhook envelope, the health
+  probe, the JSON-object guard and the continuation-cursor reader are shared
+  seam helpers in `daythread/connector_adapter.py` instead of being copied per
+  provider; `github.notifications` delegates to them unchanged and
+  `connectors._quote_param` gives an adapter the host's exact percent-encoding.
+  T2.
+
+- Connector adapters (#83, slice D): `mock.gcal`/`mock.gmail` run through the
   adapter protocol with unchanged items and cursors, all declared actions have
   host handlers, and conformance gains provider fixtures and offline cases. T2.
 

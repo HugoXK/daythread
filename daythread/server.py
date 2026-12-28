@@ -58,6 +58,7 @@ from . import (
     timers,
     tools,
     ui,
+    ui_answers,
     webhook,
 )
 from .db import connect, get_setting, init_db, is_initialized, transaction, utc_now
@@ -155,7 +156,16 @@ _CONNECTOR_COOKIE = "dt_ui_connector"
 _CONNECTOR_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 #: The cap reasons the flash cookie may carry, from ``connectors.cap_notice``.
 _CAP_REASONS = frozenset(
-    {"window", "page", "pages", "provider", "scan_budget", "document_cap", "-"}
+    {
+        "window",
+        "page",
+        "pages",
+        "messages",
+        "provider",
+        "scan_budget",
+        "document_cap",
+        "-",
+    }
 )
 
 
@@ -168,7 +178,7 @@ def _connector_notice(raw: str) -> Optional[Dict[str, Any]]:
     """
     parts = str(raw or "").split(":")
     if (
-        len(parts) in (5, 8)
+        len(parts) in (5, 8, 10)
         and parts[0] == "sync"
         and _CONNECTOR_ID.match(parts[1])
         and parts[2].isdigit()
@@ -182,7 +192,7 @@ def _connector_notice(raw: str) -> Optional[Dict[str, Any]]:
             "items": int(parts[3]),
             "cap_hit": parts[4] == "1",
         }
-        if len(parts) == 8:
+        if len(parts) >= 8:
             # The reason travels through the redirect: the page must word the
             # cap by the bound that stopped the pass, and only the sync knows it.
             if parts[5] not in ("0", "1") or not parts[6].isdigit():
@@ -192,6 +202,10 @@ def _connector_notice(raw: str) -> Optional[Dict[str, Any]]:
             notice["cap_resumes"] = parts[5] == "1"
             notice["cap_limit"] = int(parts[6]) or None
             notice["cap_reason"] = None if parts[7] == "-" else parts[7]
+        if len(parts) == 10:
+            if not all(re.fullmatch(r"[0-9]{1,10}", n) for n in parts[8:]):
+                return None
+            notice["updated"], notice["removed"] = map(int, parts[8:])
         return notice
     if len(parts) == 2 and parts[0] in ("granted", "expired", "denied", "changed", "failed", "paused") and _CONNECTOR_ID.fullmatch(parts[1]):
         return {"kind": parts[0], "id": parts[1]}
@@ -680,6 +694,9 @@ def _make_handler(
                     return
                 if path.startswith("/ui/facts/") and method == "POST":
                     self._handle_ui_fact(path, conn, request_id)
+                    return
+                if path.startswith("/ui/questions/") and method in ("GET", "POST"):
+                    self._handle_ui_question(path, method, conn, request_id)
                     return
                 if path == "/ui/inbox" and method == "GET":
                     if not _ui_enabled(conn):
@@ -2073,6 +2090,50 @@ def _make_handler(
                 return
             self._html(200, document, request_id, page_nonce)
 
+        def _handle_ui_question(self, path, method, conn, request_id):
+            match = re.fullmatch(r"/ui/questions/([0-9a-f]{32})", path)
+            if not _ui_enabled(conn) or not match:
+                self._problem(error_for_code("not_found"), request_id)
+                return
+            form = None
+            if method == "POST":
+                form = self._ui_form(request_id)
+                if form is None:
+                    return
+            error = ""
+            try:
+                task = human.get(conn, match.group(1))
+                run = timers.get_run_row(conn, task["run_id"])
+                if form is not None:
+                    if task["status"] != human.PENDING or not ui_answers.waiting(task, run):
+                        raise error_for_code("conflict", "This question is no longer waiting for an answer.")
+                    if task["assignee"] not in ("user", "any"):
+                        raise error_for_code("policy_denied", "Only the assigned operator can answer.")
+                    try:
+                        response = ui_answers.parse(task["schema"], form)
+                        answer = human.answer(conn, task["id"], response, actor="user")
+                    except ValidationError as exc:
+                        error = str(exc)
+                    else:
+                        if answer["due"]:
+                            try:
+                                timers.wake_run(conn, home, task["run_id"])
+                            except DaythreadError as exc:
+                                # A scheduler can claim this due run between commit and wake.
+                                if exc.code != "conflict":
+                                    raise
+                        self._redirect(path, request_id)
+                        return
+            except DaythreadError as exc:
+                self._problem_page(exc, request_id)
+                return
+            nonce = ui.nonce()
+            self._html(
+                400 if error else 200,
+                ui_answers.page(task, run, ui.csrf_token(csrf_secret, token), nonce, form, error),
+                request_id, nonce,
+            )
+
         def _handle_ui_conflict(self, path: str, conn, request_id: str) -> None:
             if not _ui_enabled(conn):
                 self._problem(error_for_code("not_found"), request_id)
@@ -2706,7 +2767,7 @@ def _make_handler(
                 elif action == "sync":
                     result = connectors.sync(conn, connector_id, home=home)
                     flash_cookie = (
-                        "{}={}:{}:{}:{}:{}:{}:{}:{}; Path=/ui; Max-Age=30; "
+                        "{}={}:{}:{}:{}:{}:{}:{}:{}:{}:{}; Path=/ui; Max-Age=30; "
                         "HttpOnly; SameSite=Strict".format(
                             _CONNECTOR_COOKIE,
                             "sync",
@@ -2717,6 +2778,8 @@ def _make_handler(
                             1 if result.get("cap_resumes") else 0,
                             int(result.get("cap_limit") or 0),
                             str(result.get("cap_reason") or "-"),
+                            int(result.get("updated") or 0),
+                            int(result.get("removed") or 0),
                         )
                     )
                 elif action == "disconnect":

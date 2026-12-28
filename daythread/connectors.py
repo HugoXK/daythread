@@ -1,5 +1,7 @@
 """Connector SDK: manifests, mock providers, OAuth providers, and sync."""
 
+# Calendar delta sync applies moves and cancellations atomically via _apply_calendar_delta.
+
 from __future__ import annotations
 
 import base64
@@ -144,6 +146,16 @@ def _adapter_context(
     )
 
 
+def _quote_param(value: Any, safe: str = "/") -> str:
+    """Percent-encode one provider query/path value for the adapter seam.
+
+    An adapter owns the provider request shape but never imports ``urllib``, so
+    the encoding helper stays here and keeps ``quote``'s exact semantics: the
+    URL an adapter builds is byte-identical to the one the legacy pass built.
+    """
+    return quote(str(value), safe=safe)
+
+
 def _spend_governed_slot() -> Optional[Dict[str, Any]]:
     """Spend one slot of the bound lease, if any.
 
@@ -282,70 +294,118 @@ def _sync_gmail(
     ]
 
 
+class _CalendarDelta(list):
+    """Incremental changes, never a complete snapshot of the calendar."""
+
+    capped = False
+
+
+def _calendar_change(event, google):
+    if not isinstance(event, dict) or not isinstance(event.get("id"), str) or not event["id"].strip():
+        raise ProviderError("Calendar change has no event id")
+    if not google and "@removed" in event and not isinstance(event["@removed"], dict):
+        raise ProviderError("Malformed calendar removal marker")
+    removed = (event.get("status") == "cancelled" if google else
+               "@removed" in event or event.get("isCancelled") is True)
+    if removed:
+        return {"external_id": event["id"], "removed": True}
+    start = event.get("start") or {}
+    end = event.get("end") or {}
+    if not isinstance(start, dict) or not isinstance(end, dict):
+        raise ProviderError("Malformed calendar event time")
+    when = start.get("dateTime") or start.get("date")
+    if not isinstance(when, str) or not when.strip():
+        raise ProviderError("Calendar event has no start time")
+    return {
+        "kind": "calendar",
+        "external_id": event["id"],
+        "payload": {
+            "title": event.get("summary" if google else "subject") or "(untitled)",
+            "start": when,
+            "end": end.get("dateTime") or end.get("date"),
+        },
+    }
+
+
+def _calendar_pages(now, token, opener, state, limit, *, google):
+    if limit < 1:
+        raise ValidationError("connector.max_items must be positive for calendar sync")
+    state = state if state is not None else {}
+    key = "sync_token" if google else "calendar_delta"
+    cursor = state.get(key)
+    size = min(25, limit)
+    start = now - timedelta(days=1)
+    if google:
+        endpoint = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+        base = endpoint + "?singleEvents=true&showDeleted=true&maxResults={}".format(size)
+        if cursor:
+            base += "&syncToken=" + quote(cursor, safe="")
+        else:
+            base += "&timeMin=" + quote(start.isoformat(), safe="")
+        headers = {}
+    else:
+        endpoint = "https://graph.microsoft.com/v1.0/me/calendarView/delta"
+        end = now + timedelta(days=7)
+        base = cursor or endpoint + "?startDateTime={}&endDateTime={}".format(
+            quote(start.strftime("%Y-%m-%dT%H:%M:%SZ")), quote(end.strftime("%Y-%m-%dT%H:%M:%SZ"))
+        )
+        headers = {"Prefer": 'outlook.timezone="UTC", odata.maxpagesize={}'.format(size)}
+    url = state.get("calendar_page") or base
+    changes = _CalendarDelta()
+    # Keep the exact initial parameters on every page, even across midnight.
+    for _ in range(MAX_PAGES):
+        if not url.startswith(endpoint + "?"):
+            raise ProviderError("Unexpected calendar continuation URL")
+        try:
+            data = _http_json(url, token, opener, extra_headers=headers)
+        except ProviderError as exc:
+            if (cursor or state.get("calendar_page")) and getattr(exc, "provider_status", None) == 410:
+                for name in (key, "calendar_page"):
+                    state.pop(name, None)
+                return _calendar_pages(now, token, opener, state, limit, google=google)
+            raise
+        if not isinstance(data, dict):
+            raise ProviderError("Malformed calendar page")
+        events = data.get("items", []) if google else data.get("value")
+        if not isinstance(events, list):
+            raise ProviderError("Malformed calendar page")
+        # Never advance past a partial page. A reduced limit can be smaller
+        # than a page requested by a previously saved continuation.
+        if len(events) > limit:
+            raise ValidationError("Calendar page exceeds connector.max_items. Raise the limit to {}.".format(len(events)))
+        if len(changes) + len(events) > limit:
+            break
+        changes.extend(_calendar_change(event, google) for event in events)
+        page = data.get("nextPageToken" if google else "@odata.nextLink")
+        if not page:
+            watermark = data.get("nextSyncToken" if google else "@odata.deltaLink")
+            if watermark:
+                if not google and not watermark.startswith(endpoint + "?"):
+                    raise ProviderError("Unexpected calendar delta URL")
+                state[key] = watermark
+            state.pop("calendar_page", None)
+            return changes
+        if google:
+            url = url.split("&pageToken=", 1)[0] + "&pageToken=" + quote(page, safe="")
+        else:
+            url = page
+            if not url.startswith(endpoint + "?"):
+                raise ProviderError("Unexpected calendar continuation URL")
+        if len(changes) >= limit:
+            break
+    changes.capped = True
+    state["calendar_page"] = url
+    return changes
+
+
 def _sync_google_calendar(
     now: datetime,
     token: Optional[Dict[str, Any]],
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
     state: Optional[Dict[str, str]] = None,
+    *, limit: int = 100,
 ) -> List[Dict[str, Any]]:
-    time_min = quote((now - timedelta(days=1)).isoformat())
-    state = state if state is not None else {}
-    sync_token = state.get("sync_token")
-
-    def base_url(token_value):
-        if token_value:
-            return (
-                "https://www.googleapis.com/calendar/v3/calendars/primary/events"
-                "?singleEvents=true&showDeleted=true&maxResults=25&syncToken={}".format(
-                    quote(token_value)
-                )
-            )
-        return (
-            "https://www.googleapis.com/calendar/v3/calendars/primary/events"
-            "?singleEvents=true&orderBy=startTime&maxResults=25&timeMin={}".format(
-                time_min
-            )
-        )
-
-    items = []
-    page_token = None
-    try:
-        for _ in range(MAX_PAGES):
-            url = base_url(sync_token)
-            if page_token:
-                url += "&pageToken={}".format(quote(page_token))
-            data = _http_json(url, token, opener)
-            items.extend(data.get("items", []))
-            next_sync = data.get("nextSyncToken")
-            if next_sync:
-                state["sync_token"] = str(next_sync)
-                sync_token = str(next_sync)
-            page_token = data.get("nextPageToken")
-            if not page_token:
-                break
-    except ProviderError as exc:
-        if sync_token and "410" in str(exc):
-            state.pop("sync_token", None)
-            return _sync_google_calendar(now, token, opener, state)
-        raise
-    result = []
-    for event in items:
-        if event.get("status") == "cancelled":
-            continue
-        start = (event.get("start") or {}).get("dateTime") or (event.get("start") or {}).get("date")
-        end = (event.get("end") or {}).get("dateTime") or (event.get("end") or {}).get("date")
-        result.append(
-            {
-                "kind": "calendar",
-                "external_id": str(event.get("id", "")),
-                "payload": {
-                    "title": event.get("summary") or "(untitled)",
-                    "start": start,
-                    "end": end,
-                },
-            }
-        )
-    return result
+    return _calendar_pages(now, token, opener, state, limit, google=True)
 
 
 def _sync_google_gmail(
@@ -581,56 +641,9 @@ def _sync_microsoft_calendar(
     token: Optional[Dict[str, Any]],
     opener: Optional[Callable[[urllib.request.Request], Any]] = None,
     state: Optional[Dict[str, str]] = None,
+    *, limit: int = 100,
 ) -> List[Dict[str, Any]]:
-    state = state if state is not None else {}
-    start = (now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    end = (now + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
-    initial = (
-        "https://graph.microsoft.com/v1.0/me/calendarView/delta"
-        "?startDateTime={}&endDateTime={}&$top=25&$select=id,subject,start,end".format(
-            quote(start), quote(end)
-        )
-    )
-    items = []
-    next_url = state.get("calendar_delta") or initial
-    try:
-        for _ in range(MAX_PAGES):
-            data = _http_json(
-                next_url,
-                token,
-                opener,
-                extra_headers={"Prefer": 'outlook.timezone="UTC"'},
-            )
-            for event in data.get("value", []):
-                if event.get("@removed"):
-                    continue
-                start_dt = (event.get("start") or {}).get("dateTime")
-                end_dt = (event.get("end") or {}).get("dateTime")
-                items.append(
-                    {
-                        "kind": "calendar",
-                        "external_id": str(event.get("id", "")),
-                        "payload": {
-                            "title": event.get("subject") or "(untitled)",
-                            "start": start_dt,
-                            "end": end_dt,
-                        },
-                    }
-                )
-            delta = data.get("@odata.deltaLink")
-            if delta:
-                state["calendar_delta"] = str(delta)
-            next_url = data.get("@odata.nextLink")
-            if not next_url:
-                break
-    except ProviderError as exc:
-        if state.get("calendar_delta") and (
-            "410" in str(exc) or "resync" in str(exc).lower()
-        ):
-            state.pop("calendar_delta", None)
-            return _sync_microsoft_calendar(now, token, opener, state)
-        raise
-    return items
+    return _calendar_pages(now, token, opener, state, limit, google=False)
 
 
 def _sync_microsoft_mail(
@@ -1414,6 +1427,12 @@ def _action_google_gmail_send(conn, home, token, args, opener=None):
         method="POST",
         body={"raw": raw},
     )
+
+
+def _action_google_gmail_list_messages(conn, home, token, args, opener=None):
+    """Return the messages the last sync stored; this action is local."""
+    items = list_items(conn, "google.gmail", kind="message")
+    return {"items": items, "count": len(items)}
 
 
 def _action_microsoft_calendar_create(conn, home, token, args, opener=None):
@@ -3217,6 +3236,7 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         description="Read unread Gmail and create drafts or send mail.",
         oauth_provider="google",
         action_handlers={
+            "list_messages": _action_google_gmail_list_messages,
             "create_draft": _action_google_gmail_draft,
             "send": _action_google_gmail_send,
         },
@@ -4197,6 +4217,59 @@ def sync(
         return _sync(conn, connector_id, now=now, home=home, opener=opener)
 
 
+def _apply_calendar_delta(conn, connector_id, changes, original, state):
+    """Commit each bounded batch with both views and the matching watermark."""
+    inserted = updated = removed = 0
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        current = conn.execute("SELECT status FROM connectors WHERE id=?", (connector_id,)).fetchone()
+        if not current or current["status"] != "connected" or get_state(conn, connector_id) != original:
+            raise ValidationError("Calendar sync state changed. Retry the sync.")
+        for change in changes:
+            external_id = change["external_id"]
+            item_id = _det_id("{}:calendar:{}".format(connector_id, external_id))
+            event_id = _det_id("{}:{}".format(connector_id, external_id))
+            if change.get("removed"):
+                item = conn.execute(
+                    "DELETE FROM connector_items WHERE connector=? AND kind='calendar' AND external_id=?",
+                    (connector_id, external_id),
+                )
+                event = conn.execute(
+                    "DELETE FROM calendar_events WHERE id=? AND connector=? AND external_id=? AND source_run IS NULL",
+                    (event_id, connector_id, external_id),
+                )
+                removed += int(bool(item.rowcount or event.rowcount))
+                continue
+            payload = change["payload"]
+            previous = conn.execute("SELECT payload FROM connector_items WHERE id=?", (item_id,)).fetchone()
+            value = canonical(payload)
+            stamp = utc_now()
+            if previous is None or previous["payload"] != value:
+                conn.execute(
+                    "INSERT INTO connector_items(id, connector, kind, external_id, payload, ts)"
+                    " VALUES(?, ?, 'calendar', ?, ?, ?) ON CONFLICT(id) DO UPDATE SET"
+                    " payload=excluded.payload, ts=excluded.ts",
+                    (item_id, connector_id, external_id, value, stamp),
+                )
+                taint.record(conn, "connector_item", item_id, taint.UNTRUSTED, source_event_id=external_id)
+                if previous is None:
+                    inserted += 1
+                else:
+                    updated += 1
+            conn.execute(
+                "INSERT INTO calendar_events(id,title,start,end,created_at,external_id,connector)"
+                " VALUES(?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET"
+                " title=excluded.title, start=excluded.start, end=excluded.end"
+                " WHERE calendar_events.connector=excluded.connector"
+                " AND calendar_events.external_id=excluded.external_id AND calendar_events.source_run IS NULL",
+                (event_id, payload["title"], payload["start"], payload["end"], stamp, external_id, connector_id),
+            )
+        conn.execute("UPDATE connectors SET last_sync=?, error=NULL WHERE id=?", (utc_now(), connector_id))
+        save_state(conn, connector_id, state)
+    return _sync_receipt(conn, connector_id, changes, inserted, updated, removed, changes.capped,
+                         "page" if changes.capped else None, changes.capped, None)
+
+
 def _sync(
     conn: sqlite3.Connection,
     connector_id: str,
@@ -4240,6 +4313,10 @@ def _sync(
                 )
                 if isinstance(listing, connector_adapter.SyncResult):
                     state = dict(listing.cursor or {})
+            elif connector_id in ("google.calendar", "microsoft.calendar"):
+                original = dict(state)
+                listing = spec.sync(moment, token, opener, state, limit=limit)
+                return _apply_calendar_delta(conn, connector_id, listing, original, state)
             else:
                 listing = spec.sync(moment, token, opener, state)
     except EgressDenied:
@@ -4511,9 +4588,13 @@ def _sync(
         cap_hit = bool(inserted) and (
             left > 0 or (capped and page_token is not None)
         )
-    elif reconcile and (capped or len(listing) > len(items)):
-        # The provider window or the engine slice may hide rows that this pass
-        # did not store; say so instead of leaving the mirror looking complete.
+    elif capped or (reconcile and len(listing) > len(items)):
+        # A bound the listing itself declares - an adapter's page cap, its detail
+        # budget, a legacy scan budget - hid rows this pass never stored, so the
+        # mirror must not look complete whether or not the spec reconciles; the
+        # provider window or the engine slice may also hide rows this pass did
+        # not store. The engine slice alone is a cap only for a reconciling
+        # connector, whose deletions depend on it.
         cap_hit = True
     # Why the pass stopped short, in the vocabulary the consumers render: the
     # engine window (a later sync re-slices the same listing from the top), a
@@ -4554,6 +4635,12 @@ def _sync(
         (utc_now(), connector_id),
     )
     conn.commit()
+    return _sync_receipt(conn, connector_id, items, inserted, updated, removed,
+                         cap_hit, cap_reason, cap_resumes, cap_limit)
+
+
+def _sync_receipt(conn, connector_id, items, inserted, updated, removed,
+                  cap_hit, cap_reason, cap_resumes, cap_limit):
     obs.incr(conn, "connector.items.synced", inserted)
     obs.audit(
         conn,
@@ -4590,8 +4677,9 @@ def cap_notice(result: Dict[str, Any]) -> str:
     render this, so a window cut can never be described as a page a later sync
     would resume: for ``local.files`` the walk restarts from the top, and the
     only way to index the tail is to raise the window. An adapter that knows its
-    own bound (the scan budget, the document cap, GitHub's page constant)
-    declares it on the listing, and that bound is the one named here.
+    own bound (the scan budget, the document cap, the page cap, the message
+    detail budget) declares it on the listing, and that bound is the one named
+    here.
     """
     reason = str(result.get("cap_reason") or "")
     limit = result.get("cap_limit")
@@ -4620,11 +4708,20 @@ def cap_notice(result: Dict[str, Any]) -> str:
             "index the rest".format(limit)
         )
     if reason == "pages":
-        # GitHub's unread walk restarts at page one every sync, so the window
-        # cannot reach the tail: the page constant is the bound that stopped it.
+        # A page walk that restarts at page one every sync cannot reach the tail
+        # by widening the window; the page constant is the bound that stopped it,
+        # whichever provider's walk it is.
         return (
-            "the {}-page cap (GITHUB_MAX_PAGES) stopped the pass; the next sync "
-            "starts at page one, so raising connector.max_items cannot reach the "
+            "the {}-page cap stopped the pass; the next sync starts at page one, "
+            "so raising connector.max_items cannot reach the rest".format(limit)
+        )
+    if reason == "messages":
+        # A detail budget spends one metadata read per message, so the ids past
+        # it stay unindexed and the next sync starts at the newest unread one.
+        return (
+            "the {}-message detail budget stopped the pass; the rest of the "
+            "inbox stays unindexed and the next sync starts at the newest "
+            "unread message, so raising connector.max_items cannot reach the "
             "rest".format(limit)
         )
     if reason == "provider":

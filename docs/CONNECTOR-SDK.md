@@ -240,9 +240,9 @@ The host injects `ConnectorContext`:
 
 Adapters are trusted in-process code for this slice: `ctx.http` attaches the
 connector's Bearer token to the URL the adapter supplies, and `ctx.conn`/`home`
-expose host storage. Nine first-party adapters are registered today:
-`github.notifications`, the two deterministic mocks `mock.gcal` and
-`mock.gmail`, and the six local adapters `local.ics`, `local.maildir`,
+expose host storage. Ten first-party adapters are registered today:
+`github.notifications`, `google.gmail`, the two deterministic mocks `mock.gcal`
+and `mock.gmail`, and the six local adapters `local.ics`, `local.maildir`,
 `local.files`, `local.rss`, `local.weather` and `local.git`. The GitHub adapter
 calls hardcoded `api.github.com` URLs plus the
 `_github_next_url` host check; the local adapters read only the absolute path
@@ -266,10 +266,48 @@ implementation. A local adapter refuses a configured path containing `..` before
 any reader runs, and the existing connect/sync symlink and special-file checks
 still run before a read. `mock.gcal` (`list_events`, `write_note`) and
 `mock.gmail` (`list_messages`) follow the same dispatch with registry items and
-an unchanged cursor; read actions answer from the mirror. The remaining 8 of 17
-built-ins keep their current dispatch until later slices. Adapter lookup happens
+an unchanged cursor; read actions answer from the mirror. `google.gmail`
+(`list_messages`, `create_draft`, `send`) follows the same dispatch: the list
+walk, the per-message metadata read, the item mapping and the caller's clock are
+the ones the connector shipped, and its result declares the page cap and the
+ten-message detail budget. The host propagates that declaration into
+`cap_hit`/`cap_reason`/`cap_limit`, and `cap_notice` names the page cap or the
+message detail budget. Its
+`next_cursor` is reported for the protocol and the harness; the host neither
+persists nor returns it, so a page-capped pass restarts at page one like
+`github.notifications`. The remaining 7 of 17 built-ins keep their current
+dispatch until later slices. Adapter lookup happens
 at dispatch time and an adapter that cannot be loaded is refused before any
 provider request.
+
+### Shared seam helpers
+
+Four provider-agnostic helpers live in `daythread/connector_adapter.py` so a
+network adapter does not copy them per provider:
+
+| Helper | Contract |
+|---|---|
+| `_verify_signed_delivery(connector_id, ctx, headers, body)` | Verifies the documented signed envelope and returns `{connector, event, delivery_id, verified, payload}`; only `connector` differs per provider, and a delivery that does not verify emits no event. |
+| `_probe_health(connector_id, ctx, url, extra_headers=None)` | Probes one provider URL and returns the structured health status above; it never raises on a provider failure. |
+| `_json_object(payload, what)` | Returns the payload when the provider answered with a JSON object and maps anything else to `provider_error`. |
+| `_continuation(payload, field, connector_id)` | Returns the provider continuation token, `None` when the feed ended, and `provider_error` when the provider sent a field that is not a usable string token. |
+
+`connectors._quote_param(value, safe="/")` gives an adapter the host's exact
+`urllib.parse.quote` encoding, so an adapter builds byte-identical URLs without
+importing `urllib` itself. `github.notifications` delegates its webhook
+verification and its health probe to these helpers with unchanged behaviour.
+
+### Declared caps and the host result
+
+`connectors.sync` reports a bound an adapter declares on its `SyncResult`
+(`capped`, `cap_reason`, `cap_limit`) for every connector, not only for a
+reconciling one: a page cap or a detail budget that hid rows must not leave the
+mirror looking complete. The engine slice (`connector.max_items`) is a cap only
+for a reconciling connector, whose deletions depend on it, and a pass that is
+merely incomplete without declaring a bound (a malformed page, an unreadable
+walk) stays uncapped. `cap_notice` words the bound provider-neutrally: a `pages`
+cap names the page count and a `messages` cap names the detail budget, and
+neither is described as a cut a later sync resumes.
 
 ## Conformance harness and `dt connector test`
 

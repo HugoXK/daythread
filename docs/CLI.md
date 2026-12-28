@@ -991,7 +991,11 @@ threshold, `2` usage or I/O error. `--fail-on` is `any` (default), `secret`
 Detectors are deterministic patterns, not a classifier: AWS access key ids,
 GitHub tokens (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_` and `github_pat_`), PEM private
 key blocks, JWTs, Slack `xox[baprs]-` tokens, URLs carrying userinfo, E.164 phone
-numbers, email addresses and Luhn-valid card numbers. A generic high-entropy
+numbers, email addresses and Luhn-valid card numbers. A card run counts only
+when it is bounded by non-alphanumeric characters (or the string ends), so a
+Luhn-valid digit run inside a UUID or hash is not a card finding. A label
+prefix such as `card-` or `PAN-` still leaves the number at a boundary. A generic
+high-entropy
 rule catches anything else Shannon-random (at least 4.0 bits per character,
 20+ characters, and at least two character classes, so a long lowercase word
 does not trip it). Findings are reported in document order and never overlap.
@@ -1691,6 +1695,12 @@ once. The `run.woken` step records `late_by_seconds` when the tick ran after
 does not lose the wait. A wake whose clock is behind the run's last write is
 recorded as `run.clock_anomaly` rather than trusted silently.
 
+In the browser, open **Inbox → Questions** or follow the question from a
+waiting run. Choose values for boolean and enum fields, enter text or numbers,
+and use JSON for nested fields or free-form objects. Leave optional fields
+blank to omit them. Saving the answer resumes only the associated run.
+The receipt shows the current run status without displaying the saved answer.
+
 An answer is untrusted input. `dt human answer` validates the response against
 the task's schema (type, `enum`, `minLength`/`maxLength`,
 `minimum`/`maximum`, `required`, `items`, depth ≤ 8, ≤ 64 KiB); a key the schema
@@ -2367,7 +2377,10 @@ and needs no connected row (`--json` also works before `connector`). For
 `local.git` the transport-only cases are replaced by `sync_local`, which runs
 one pass against a temporary fixture and never calls the stub; for `mock.gcal`
 and `mock.gmail` they are replaced by `sync_offline` (one deterministic pass,
-no stub call, cursor unchanged) and a healthy `health`. An id with no adapter or
+no stub call, cursor unchanged) and a healthy `health`. `google.gmail` runs the
+full transport case set against its registered provider fixture (a two-page list
+walk with one metadata read per message, a single-pass quota probe, a failing
+provider and a malformed continuation). An id with no adapter or
 no conformance fixture fails closed with `adapter_load`. Exit `0` only when
 every case passes; otherwise exit `1`
 and each failed case is named with its reason. See `docs/CONNECTOR-SDK.md` for
@@ -2711,6 +2724,14 @@ raises `ConnectorLockTimeout` instead of attempting a second exchange.
   the next pass drains the rows after it in provider order instead of skipping
   them.
 
+Google and Microsoft calendar sync updates imported events by provider ID.
+The CLI and Connections report updated and removed counts when changes occur.
+Only explicit cancellations and provider removal markers delete imported rows.
+Missing events are retained, including on a fresh scan after cursor expiry.
+When a page limit stops a sync, run it again to resume. The final page
+advances the incremental cursor. If a saved page exceeds a newly lowered
+`connector.max_items`, restore the previous limit to finish the page.
+
 The sync result's `cap_hit` (also the parenthetical in `dt connector sync`) means
 rows were left unindexed; whether a later sync continues them depends on the
 bound that stopped the pass, which `cap_resumes` below says. A pass that stored
@@ -2734,18 +2755,25 @@ whether a later sync continues it:
   `cap_resumes` is false; narrow the directory.
 - `document_cap` - `local.files` stopped at its 500-document cap. `cap_resumes`
   is false; split the directory.
-- `pages` - `github.notifications` stopped at its `GITHUB_MAX_PAGES` page
-  constant (3 pages of 50 threads). `cap_resumes` is false: the next sync
-  starts again at page one, so raising `connector.max_items` cannot reach the
-  tail. `cap_limit` is the page count.
+- `pages` - a page walk stopped at its page constant: `github.notifications`
+  uses `GITHUB_MAX_PAGES` (3 pages of 50 threads) and `google.gmail` uses
+  `MAX_PAGES` (5 pages of the unread list). `cap_resumes` is false: the next
+  sync starts again at page one, so raising `connector.max_items` cannot reach
+  the tail. `cap_limit` is the page count.
+- `messages` - a walk stopped at its message detail budget: `google.gmail`
+  spends one metadata read per message and stops at ten, so the ids past the
+  budget stay unindexed. `cap_resumes` is false: the next sync starts again at
+  the newest unread message, so raising `connector.max_items` cannot reach the
+  tail. `cap_limit` is the budget.
 - `provider` - the provider advertised a next page the connector may not follow
   (a next link on a foreign host). `cap_resumes` is false and `cap_limit` is
   null: no ceiling of ours is the reason the tail is unindexed.
 
 `cap_limit` carries the number that stopped the pass (`connector.max_items` for
-`window`, 5000 for `scan_budget`, 500 for `document_cap`, `GITHUB_MAX_PAGES` for
-`pages`), except for `page`, where the provider's own paging decides and the
-number is null. All three rendered messages - the
+`window`, 5000 for `scan_budget`, 500 for `document_cap`, `GITHUB_MAX_PAGES` or
+`MAX_PAGES` for `pages`, 10 for `messages`), except for `page`, where the
+provider's own paging decides and the number is null. All three rendered
+messages - the
 tool summary, the `dt connector sync` line and the UI flash - word the cap from
 these fields, so a window cut never claims that the next sync will fetch the
 rest. `cap_hit` stays for compatibility.

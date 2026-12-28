@@ -186,6 +186,74 @@ def _github_fixture() -> NetworkFixture:
 register_fixture("github.notifications", _github_fixture)
 
 
+def _gmail_detail(message_id: str) -> Dict[str, Any]:
+    return {
+        "id": message_id,
+        "snippet": "Conformance message {}".format(message_id),
+        "internalDate": "1795000000000",
+        "payload": {
+            "headers": [
+                {"name": "From", "value": "{}@example.com".format(message_id)},
+                {"name": "Subject", "value": "Conformance {}".format(message_id)},
+            ]
+        },
+    }
+
+
+def _gmail_detail_for(url: str) -> Dict[str, Any]:
+    return _gmail_detail(url.split("/messages/", 1)[1].split("?", 1)[0])
+
+
+def _gmail_pages_transport() -> _StubTransport:
+    """Two list pages plus one metadata read per message."""
+
+    def handler(url: str, _call: int) -> Any:
+        if "/messages/" in url:
+            return _response(_gmail_detail_for(url))
+        if "pageToken={}".format(PAGE_CURSOR) in url:
+            return _response({"messages": [{"id": "msg-3"}]})
+        return _response(
+            {
+                "messages": [{"id": "msg-1"}, {"id": "msg-2"}],
+                "nextPageToken": PAGE_CURSOR,
+            }
+        )
+
+    return _StubTransport(handler)
+
+
+def _gmail_short_transport() -> _StubTransport:
+    """One complete pass: one list request plus two metadata reads."""
+
+    def handler(url: str, _call: int) -> Any:
+        if "/messages/" in url:
+            return _response(_gmail_detail_for(url))
+        return _response({"messages": [{"id": "msg-1"}, {"id": "msg-2"}]})
+
+    return _StubTransport(handler)
+
+
+def _gmail_malformed_transport() -> _StubTransport:
+    return _StubTransport(
+        lambda url, _call: _response(
+            {"messages": [{"id": "msg-1"}], "nextPageToken": 12345}
+        )
+    )
+
+
+def _gmail_fixture() -> NetworkFixture:
+    return NetworkFixture(
+        pages=_gmail_pages_transport,
+        short=_gmail_short_transport,
+        failing=_failing_transport,
+        malformed=_gmail_malformed_transport,
+        short_calls=3,
+    )
+
+
+register_fixture("google.gmail", _gmail_fixture)
+
+
 def _context(
     adapter: connector_adapter.ConnectorAdapter,
     transport: _StubTransport,
