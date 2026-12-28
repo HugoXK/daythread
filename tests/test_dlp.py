@@ -110,6 +110,9 @@ class CardBoundaryTest(unittest.TestCase):
             "4111111111111111-end",
             "4111111111111111-",
             "(4111-1111-1111-1111)",
+            "4111111111111111 " + self.UUID_HYPHENATED,
+            "4111111111111111-" + self.UUID_HYPHENATED,
+            "id-" + self.UUID_HYPHENATED + " 4111111111111111",
         ):
             with self.subTest(text=text):
                 self.assertIn("card_number", kinds(text))
