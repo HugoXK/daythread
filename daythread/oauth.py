@@ -1,5 +1,7 @@
 """OAuth2 authorization-code + PKCE flow with encrypted token storage."""
 
+# Hosted browser authorization returns consent to the authenticated HTTPS workspace.
+
 from __future__ import annotations
 
 import base64
