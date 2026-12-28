@@ -991,7 +991,11 @@ threshold, `2` usage or I/O error. `--fail-on` is `any` (default), `secret`
 Detectors are deterministic patterns, not a classifier: AWS access key ids,
 GitHub tokens (`ghp_`/`gho_`/`ghu_`/`ghs_`/`ghr_` and `github_pat_`), PEM private
 key blocks, JWTs, Slack `xox[baprs]-` tokens, URLs carrying userinfo, E.164 phone
-numbers, email addresses and Luhn-valid card numbers. A generic high-entropy
+numbers, email addresses and Luhn-valid card numbers. A card run counts only
+when it is bounded by non-alphanumeric characters (or the string ends), so a
+Luhn-valid digit run inside a UUID or hash is not a card finding. A label
+prefix such as `card-` or `PAN-` still leaves the number at a boundary. A generic
+high-entropy
 rule catches anything else Shannon-random (at least 4.0 bits per character,
 20+ characters, and at least two character classes, so a long lowercase word
 does not trip it). Findings are reported in document order and never overlap.

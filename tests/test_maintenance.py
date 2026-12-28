@@ -8,7 +8,7 @@ from daythread import backup, maintenance, runtime
 from daythread.db import connect, init_db
 
 OLD = "2000-01-01T00:00:00+00:00"
-NOW = "2026-11-26T00:00:00+00:00"
+NOW = (datetime.now(timezone.utc) - timedelta(days=1)).replace(microsecond=0).isoformat()
 
 
 class MaintenanceTest(unittest.TestCase):
