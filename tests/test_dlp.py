@@ -88,14 +88,27 @@ class CardBoundaryTest(unittest.TestCase):
                 self.assertNotIn("card_number", kinds('id="{}"'.format(token)))
                 self.assertNotIn("card_number", kinds(token))
 
+    def test_hyphen_context_still_blocks_uuid_and_hash_runs(self):
+        for text in (
+            "id-" + self.UUID_HYPHENATED,
+            "id-" + self.UUID_HYPHENATED_DIGITS,
+            "digest-sha256:ab4111111111111111cd",
+            "sha256:ab4111111111111111cd-end",
+        ):
+            with self.subTest(text=text):
+                self.assertNotIn("card_number", kinds(text))
+
     def test_real_cards_still_match_at_token_boundaries(self):
         for text in (
             "card 4111 1111 1111 1111 end",
             "card=4111111111111111",
             "card-4111111111111111",
             "PAN-4111111111111111",
+            "order-4111111111111111",
             "card-4111-1111-1111-1111",
             "4111111111111111-card",
+            "4111111111111111-end",
+            "4111111111111111-",
             "(4111-1111-1111-1111)",
         ):
             with self.subTest(text=text):
