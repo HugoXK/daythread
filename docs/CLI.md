@@ -2741,14 +2741,16 @@ whether a later sync continues it:
   `cap_resumes` is false; narrow the directory.
 - `document_cap` - `local.files` stopped at its 500-document cap. `cap_resumes`
   is false; split the directory.
-- `pages` - `github.notifications` stopped at its `GITHUB_MAX_PAGES` page
-  constant (3 pages of 50 threads), or `google.gmail` stopped at its page cap
-  (`MAX_PAGES`, 5 pages of the unread list). `cap_resumes` is false: the next
+- `pages` - a page walk stopped at its page constant: `github.notifications`
+  uses `GITHUB_MAX_PAGES` (3 pages of 50 threads) and `google.gmail` uses
+  `MAX_PAGES` (5 pages of the unread list). `cap_resumes` is false: the next
   sync starts again at page one, so raising `connector.max_items` cannot reach
   the tail. `cap_limit` is the page count.
-- `messages` - `google.gmail` stopped at its ten-message detail budget while the
-  unread list held more messages. `cap_resumes` is false; the rest of the inbox
-  stays unindexed.
+- `messages` - a walk stopped at its message detail budget: `google.gmail`
+  spends one metadata read per message and stops at ten, so the ids past the
+  budget stay unindexed. `cap_resumes` is false: the next sync starts again at
+  the newest unread message, so raising `connector.max_items` cannot reach the
+  tail. `cap_limit` is the budget.
 - `provider` - the provider advertised a next page the connector may not follow
   (a next link on a foreign host). `cap_resumes` is false and `cap_limit` is
   null: no ceiling of ours is the reason the tail is unindexed.

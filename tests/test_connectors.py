@@ -1709,7 +1709,9 @@ END:VCALENDAR
         self.assertEqual(result["cap_limit"], connectors.GITHUB_MAX_PAGES)
         self.assertFalse(result["cap_resumes"])
         notice = connectors.cap_notice(result)
-        self.assertIn("3-page cap", notice)
+        # The bound is named, the provider constant is not: a page cap is a page
+        # cap whichever walk hit it.
+        self.assertIn("{}-page cap".format(connectors.GITHUB_MAX_PAGES), notice)
         self.assertNotIn("GITHUB_MAX_PAGES", notice)
         self.assertIn("raising connector.max_items cannot reach", notice)
         self.assertNotIn("raise it to index", notice)

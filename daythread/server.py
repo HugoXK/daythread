@@ -152,7 +152,16 @@ _CONNECTOR_COOKIE = "dt_ui_connector"
 _CONNECTOR_ID = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 #: The cap reasons the flash cookie may carry, from ``connectors.cap_notice``.
 _CAP_REASONS = frozenset(
-    {"window", "page", "pages", "provider", "scan_budget", "document_cap", "-"}
+    {
+        "window",
+        "page",
+        "pages",
+        "messages",
+        "provider",
+        "scan_budget",
+        "document_cap",
+        "-",
+    }
 )
 
 

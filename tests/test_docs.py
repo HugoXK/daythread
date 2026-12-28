@@ -330,6 +330,9 @@ class ConnectorSyncDocsTest(unittest.TestCase):
         for bound in ("GITHUB_MAX_PAGES", "5000", "500", "10",
                       "connector.max_items"):
             self.assertIn(bound, section)
+        # A message budget is named as the budget that stopped the pass, not as
+        # a window a later sync would drain.
+        self.assertIn("detail budget", section)
 
     def test_connector_section_says_reset_clears_the_whole_sync_state(self):
         self.assertIn("clears the whole stored sync state", self._connector_section())
