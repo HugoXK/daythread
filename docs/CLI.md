@@ -2374,7 +2374,10 @@ and `mock.gmail` they are replaced by `sync_offline` (one deterministic pass,
 no stub call, cursor unchanged) and a healthy `health`. `google.gmail` runs the
 full transport case set against its registered provider fixture (a two-page list
 walk with one metadata read per message, a single-pass quota probe, a failing
-provider and a malformed continuation). An id with no adapter or
+provider and a malformed continuation), and so does `microsoft.mail` (a two-page
+Graph delta walk, one request per pass because Graph carries the whole message
+in the delta page, a failing provider and a malformed continuation). An id with
+no adapter or
 no conformance fixture fails closed with `adapter_load`. Exit `0` only when
 every case passes; otherwise exit `1`
 and each failed case is named with its reason. See `docs/CONNECTOR-SDK.md` for
@@ -2742,8 +2745,10 @@ whether a later sync continues it:
 - `document_cap` - `local.files` stopped at its 500-document cap. `cap_resumes`
   is false; split the directory.
 - `pages` - a page walk stopped at its page constant: `github.notifications`
-  uses `GITHUB_MAX_PAGES` (3 pages of 50 threads) and `google.gmail` uses
-  `MAX_PAGES` (5 pages of the unread list). `cap_resumes` is false: the next
+  uses `GITHUB_MAX_PAGES` (3 pages of 50 threads) and `google.gmail` and
+  `microsoft.mail` use
+  `MAX_PAGES` (5 pages of the unread list, or of the Graph delta walk).
+  `cap_resumes` is false: the next
   sync starts again at page one, so raising `connector.max_items` cannot reach
   the tail. `cap_limit` is the page count.
 - `messages` - a walk stopped at its message detail budget: `google.gmail`

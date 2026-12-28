@@ -240,9 +240,10 @@ The host injects `ConnectorContext`:
 
 Adapters are trusted in-process code for this slice: `ctx.http` attaches the
 connector's Bearer token to the URL the adapter supplies, and `ctx.conn`/`home`
-expose host storage. Ten first-party adapters are registered today:
-`github.notifications`, `google.gmail`, the two deterministic mocks `mock.gcal`
-and `mock.gmail`, and the six local adapters `local.ics`, `local.maildir`,
+expose host storage. Eleven first-party adapters are registered today:
+`github.notifications`, `google.gmail`, `microsoft.mail`, the two deterministic
+mocks `mock.gcal` and `mock.gmail`, and the six local adapters `local.ics`,
+`local.maildir`,
 `local.files`, `local.rss`, `local.weather` and `local.git`. The GitHub adapter
 calls hardcoded `api.github.com` URLs plus the
 `_github_next_url` host check; the local adapters read only the absolute path
@@ -275,7 +276,12 @@ ten-message detail budget. The host propagates that declaration into
 message detail budget. Its
 `next_cursor` is reported for the protocol and the harness; the host neither
 persists nor returns it, so a page-capped pass restarts at page one like
-`github.notifications`. The remaining 7 of 17 built-ins keep their current
+`github.notifications`. `microsoft.mail` (`list_messages`, `create_draft`,
+`send`) follows the same dispatch on the Graph delta walk: the item mapping, the
+stored `mail_delta` link and the caller's clock are the ones the connector
+shipped, an expired delta link (410 Gone) resyncs from the initial URL once, and
+its result declares the page cap instead of reporting a truncated mailbox as
+complete. The remaining 6 of 17 built-ins keep their current
 dispatch until later slices. Adapter lookup happens
 at dispatch time and an adapter that cannot be loaded is refused before any
 provider request.

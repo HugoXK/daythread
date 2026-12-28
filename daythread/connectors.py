@@ -1471,6 +1471,12 @@ def _action_microsoft_calendar_move(conn, home, token, args, opener=None):
     )
 
 
+def _action_microsoft_mail_list_messages(conn, home, token, args, opener=None):
+    """Return the messages the last sync stored; this action is local."""
+    items = list_items(conn, "microsoft.mail", kind="message")
+    return {"items": items, "count": len(items)}
+
+
 def _action_microsoft_mail_draft(conn, home, token, args, opener=None):
     to = str(args.get("to", "")).strip()
     if not to:
@@ -3285,6 +3291,7 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         description="Read unread Microsoft 365 mail, create drafts, or send.",
         oauth_provider="microsoft",
         action_handlers={
+            "list_messages": _action_microsoft_mail_list_messages,
             "create_draft": _action_microsoft_mail_draft,
             "send": _action_microsoft_mail_send,
         },

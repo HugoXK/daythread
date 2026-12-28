@@ -254,6 +254,67 @@ def _gmail_fixture() -> NetworkFixture:
 register_fixture("google.gmail", _gmail_fixture)
 
 
+def _graph_mail_message(message_id: str) -> Dict[str, Any]:
+    return {
+        "id": message_id,
+        "subject": "Conformance {}".format(message_id),
+        "bodyPreview": "Conformance message {}".format(message_id),
+        "receivedDateTime": "2026-12-08T09:00:00Z",
+        "from": {"emailAddress": {"address": "{}@example.com".format(message_id)}},
+    }
+
+
+def _graph_mail_pages_transport() -> _StubTransport:
+    """Two delta pages, the second reached through an ``@odata.nextLink``."""
+
+    def handler(url: str, _call: int) -> Any:
+        if PAGE_CURSOR in url:
+            return _response({"value": [_graph_mail_message("msg-3")]})
+        return _response(
+            {
+                "value": [
+                    _graph_mail_message("msg-1"),
+                    _graph_mail_message("msg-2"),
+                ],
+                "@odata.nextLink": (
+                    "https://graph.microsoft.com/v1.0/me/messages/delta"
+                    "?$skiptoken={}".format(PAGE_CURSOR)
+                ),
+            }
+        )
+
+    return _StubTransport(handler)
+
+
+def _graph_mail_short_transport() -> _StubTransport:
+    """One complete pass: Graph carries the whole message in the delta page."""
+
+    return _StubTransport(
+        lambda url, _call: _response({"value": [_graph_mail_message("msg-1")]})
+    )
+
+
+def _graph_mail_malformed_transport() -> _StubTransport:
+    return _StubTransport(
+        lambda url, _call: _response(
+            {"value": [_graph_mail_message("msg-1")], "@odata.nextLink": 12345}
+        )
+    )
+
+
+def _graph_mail_fixture() -> NetworkFixture:
+    return NetworkFixture(
+        pages=_graph_mail_pages_transport,
+        short=_graph_mail_short_transport,
+        failing=_failing_transport,
+        malformed=_graph_mail_malformed_transport,
+        short_calls=1,
+    )
+
+
+register_fixture("microsoft.mail", _graph_mail_fixture)
+
+
 def _context(
     adapter: connector_adapter.ConnectorAdapter,
     transport: _StubTransport,
