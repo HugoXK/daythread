@@ -4521,9 +4521,12 @@ def _sync(
         cap_hit = bool(inserted) and (
             left > 0 or (capped and page_token is not None)
         )
-    elif reconcile and (capped or len(listing) > len(items)):
-        # The provider window or the engine slice may hide rows that this pass
-        # did not store; say so instead of leaving the mirror looking complete.
+    elif capped or (reconcile and len(listing) > len(items)):
+        # A bound the listing itself declares - an adapter's page cap, its detail
+        # budget, a legacy scan budget - hid rows this pass never stored, so the
+        # mirror must not look complete whether or not the spec reconciles. The
+        # engine slice alone is a cap only for a reconciling connector, whose
+        # deletions depend on it.
         cap_hit = True
     # Why the pass stopped short, in the vocabulary the consumers render: the
     # engine window (a later sync re-slices the same listing from the top), a
@@ -4600,7 +4603,7 @@ def cap_notice(result: Dict[str, Any]) -> str:
     render this, so a window cut can never be described as a page a later sync
     would resume: for ``local.files`` the walk restarts from the top, and the
     only way to index the tail is to raise the window. An adapter that knows its
-    own bound (the scan budget, the document cap, GitHub's page constant)
+    own bound (the scan budget, the document cap, a page cap, a detail budget)
     declares it on the listing, and that bound is the one named here.
     """
     reason = str(result.get("cap_reason") or "")
@@ -4630,12 +4633,20 @@ def cap_notice(result: Dict[str, Any]) -> str:
             "index the rest".format(limit)
         )
     if reason == "pages":
-        # GitHub's unread walk restarts at page one every sync, so the window
-        # cannot reach the tail: the page constant is the bound that stopped it.
+        # A page walk that restarts at page one every sync cannot reach the tail
+        # by widening the window; the page constant is the bound that stopped it,
+        # whichever provider's walk it is.
         return (
-            "the {}-page cap (GITHUB_MAX_PAGES) stopped the pass; the next sync "
-            "starts at page one, so raising connector.max_items cannot reach the "
-            "rest".format(limit)
+            "the {}-page cap stopped the pass; the next sync starts at page one, "
+            "so raising connector.max_items cannot reach the rest".format(limit)
+        )
+    if reason == "messages":
+        # A detail budget spends one metadata read per message, so the ids past
+        # it stay unindexed and the next sync starts at the newest unread one.
+        return (
+            "the {}-message detail budget stopped the pass; the next sync starts "
+            "at the newest unread message, so raising connector.max_items cannot "
+            "reach the rest".format(limit)
         )
     if reason == "provider":
         return (

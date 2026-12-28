@@ -2738,18 +2738,23 @@ whether a later sync continues it:
   `cap_resumes` is false; narrow the directory.
 - `document_cap` - `local.files` stopped at its 500-document cap. `cap_resumes`
   is false; split the directory.
-- `pages` - `github.notifications` stopped at its `GITHUB_MAX_PAGES` page
-  constant (3 pages of 50 threads). `cap_resumes` is false: the next sync
-  starts again at page one, so raising `connector.max_items` cannot reach the
-  tail. `cap_limit` is the page count.
+- `pages` - a page walk stopped at its page constant: `github.notifications`
+  uses `GITHUB_MAX_PAGES` (3 pages of 50 threads). `cap_resumes` is false: the
+  next sync starts again at page one, so raising `connector.max_items` cannot
+  reach the tail. `cap_limit` is the page count.
+- `messages` - a walk stopped at its message detail budget: the pass spends one
+  metadata read per message, so the ids past the budget stay unindexed.
+  `cap_resumes` is false: the next sync starts again at the newest unread
+  message, so raising `connector.max_items` cannot reach the tail. `cap_limit`
+  is the budget.
 - `provider` - the provider advertised a next page the connector may not follow
   (a next link on a foreign host). `cap_resumes` is false and `cap_limit` is
   null: no ceiling of ours is the reason the tail is unindexed.
 
 `cap_limit` carries the number that stopped the pass (`connector.max_items` for
 `window`, 5000 for `scan_budget`, 500 for `document_cap`, `GITHUB_MAX_PAGES` for
-`pages`), except for `page`, where the provider's own paging decides and the
-number is null. All three rendered messages - the
+`pages`, the budget for `messages`), except for `page`, where the provider's own
+paging decides and the number is null. All three rendered messages - the
 tool summary, the `dt connector sync` line and the UI flash - word the cap from
 these fields, so a window cut never claims that the next sync will fetch the
 rest. `cap_hit` stays for compatibility.

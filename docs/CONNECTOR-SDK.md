@@ -288,6 +288,18 @@ network adapter does not copy them per provider:
 importing `urllib` itself. `github.notifications` delegates its webhook
 verification and its health probe to these helpers with unchanged behaviour.
 
+### Declared caps and the host result
+
+`connectors.sync` reports a bound an adapter declares on its `SyncResult`
+(`capped`, `cap_reason`, `cap_limit`) for every connector, not only for a
+reconciling one: a page cap or a detail budget that hid rows must not leave the
+mirror looking complete. The engine slice (`connector.max_items`) is a cap only
+for a reconciling connector, whose deletions depend on it, and a pass that is
+merely incomplete without declaring a bound (a malformed page, an unreadable
+walk) stays uncapped. `cap_notice` words the bound provider-neutrally: a `pages`
+cap names the page count and a `messages` cap names the detail budget, and
+neither is described as a cut a later sync resumes.
+
 ## Conformance harness and `dt connector test`
 
 `daythread/connector_conformance.py` is the offline harness behind
