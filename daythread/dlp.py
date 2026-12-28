@@ -69,14 +69,42 @@ _EMAIL_RE = re.compile(
     r"(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?\.)+[A-Za-z]{2,}\.?"
     r"(?![A-Za-z0-9-]|\.[A-Za-z0-9])"
 )
-# A card run only counts at a token boundary: digits adjacent to a letter or
-# digit, or hanging off a hyphen inside an identifier (a UUID, a hash, an id),
-# belong to that longer token, not to a card. Space/hyphen groups inside a card
-# stay permitted (#828).
+# A card run counts at any non-alphanumeric boundary, including a label
+# hyphen (`card-4111...`). Hyphenated UUIDs/hashes are rejected by
+# _card_outside_identifier because they cannot be told apart by a boundary
+# expression alone (#828).
 _CARD_RE = re.compile(
-    r"(?<![A-Za-z0-9])(?<![A-Za-z0-9]-)(?:\d[ -]?){12,18}\d"
-    r"(?![A-Za-z0-9])(?!-[A-Za-z0-9])"
+    r"(?<![A-Za-z0-9])(?:\d[ -]?){12,18}\d(?![A-Za-z0-9])"
 )
+
+# Identifiers whose digit runs are not cards: a UUID, or a 32+ character hex
+# string (compact UUID/hash). The guard is applied to the candidate's local
+# token, so it does not reject a card preceded by a label such as `card-`.
+_IDENTIFIER_RE = re.compile(
+    r"(?<![0-9A-Fa-f])(?:"
+    r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
+    r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}"
+    r"|[0-9A-Fa-f]{32,})"
+    r"(?![0-9A-Fa-f])"
+)
+
+
+def _card_outside_identifier(text: str, start: int, end: int) -> bool:
+    """False when the candidate digits are inside a UUID or hash."""
+    token_start = start
+    while token_start and (
+        text[token_start - 1].isalnum() or text[token_start - 1] == "-"
+    ):
+        token_start -= 1
+    token_end = end
+    while token_end < len(text) and (
+        text[token_end].isalnum() or text[token_end] == "-"
+    ):
+        token_end += 1
+    for identifier in _IDENTIFIER_RE.finditer(text, token_start, token_end):
+        if identifier.start() < end and start < identifier.end():
+            return False
+    return True
 
 
 _URL_TRAILING_PUNCTUATION = ".,;:!?\"'"
@@ -175,13 +203,15 @@ class Detector:
     def __init__(self, kind: str, detector: str, severity: str,
                  pattern: Pattern[str],
                  validator: Optional[Callable[[str], bool]] = None,
-                 trim: Optional[Callable[[str, int, int], Tuple[int, int]]] = None) -> None:
+                 trim: Optional[Callable[[str, int, int], Tuple[int, int]]] = None,
+                 guard: Optional[Callable[[str, int, int], bool]] = None) -> None:
         self.kind = kind
         self.detector = detector
         self.severity = severity
         self.pattern = pattern
         self.validator = validator
         self.trim = trim
+        self.guard = guard
 
     def matches(self, text: str) -> List[Tuple[int, int]]:
         spans = []
@@ -190,6 +220,8 @@ class Detector:
             if self.trim is not None:
                 start, end = self.trim(text, start, end)
             if end <= start:
+                continue
+            if self.guard is not None and not self.guard(text, start, end):
                 continue
             if self.validator is not None and not self.validator(text[start:end]):
                 continue
@@ -210,7 +242,8 @@ DETECTORS: Tuple[Detector, ...] = (
              trim=_trim_url_tail),
     Detector("phone", "e164_phone", SEVERITY_PII, _PHONE_RE),
     Detector("email", "email_address", SEVERITY_PII, _EMAIL_RE, trim=_trim_email_tail),
-    Detector("card_number", "luhn_card", SEVERITY_PII, _CARD_RE, _luhn_valid),
+    Detector("card_number", "luhn_card", SEVERITY_PII, _CARD_RE, _luhn_valid,
+             guard=_card_outside_identifier),
     Detector("high_entropy_string", "shannon_entropy", SEVERITY_SECRET, _ENTROPY_RE,
              _entropy_fires),
 )

@@ -92,6 +92,10 @@ class CardBoundaryTest(unittest.TestCase):
         for text in (
             "card 4111 1111 1111 1111 end",
             "card=4111111111111111",
+            "card-4111111111111111",
+            "PAN-4111111111111111",
+            "card-4111-1111-1111-1111",
+            "4111111111111111-card",
             "(4111-1111-1111-1111)",
         ):
             with self.subTest(text=text):
