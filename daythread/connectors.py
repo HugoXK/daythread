@@ -110,6 +110,7 @@ def _adapter_context(
     *,
     conn: Optional[sqlite3.Connection] = None,
     home: Optional[Any] = None,
+    max_items: int = 100,
 ) -> connector_adapter.ConnectorContext:
     """Build the host-injected context for one adapter call (#83 slice B).
 
@@ -143,6 +144,7 @@ def _adapter_context(
         clock=lambda: moment,
         conn=conn,
         home=home,
+        max_items=max_items,
     )
 
 
@@ -1502,6 +1504,12 @@ def _action_microsoft_calendar_move(conn, home, token, args, opener=None):
         method="PATCH",
         body=body,
     )
+
+
+def _action_microsoft_calendar_list_events(conn, home, token, args, opener=None):
+    """Return the events the last sync stored; this action is local."""
+    items = list_items(conn, "microsoft.calendar", kind="calendar")
+    return {"items": items, "count": len(items)}
 
 
 def _action_microsoft_mail_list_messages(conn, home, token, args, opener=None):
@@ -3305,6 +3313,7 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         description="Read and write Microsoft 365 calendar events.",
         oauth_provider="microsoft",
         action_handlers={
+            "list_events": _action_microsoft_calendar_list_events,
             "create_event": _action_microsoft_calendar_create,
             "move_event": _action_microsoft_calendar_move,
         },
@@ -4342,14 +4351,28 @@ def _sync(
         ), _oauth_context(conn, home):
             adapter = connector_adapter.get_adapter(connector_id)
             if adapter is not None:
+                # A calendar delta is committed through _apply_calendar_delta,
+                # which compares the stored state with the state read before the
+                # pass, so the adapter route captures that original too.
+                original = dict(state)
                 listing = adapter.sync(
                     _adapter_context(
-                        connector_id, moment, token, opener, conn=conn, home=home
+                        connector_id,
+                        moment,
+                        token,
+                        opener,
+                        conn=conn,
+                        home=home,
+                        max_items=limit,
                     ),
                     dict(state),
                 )
                 if isinstance(listing, connector_adapter.SyncResult):
                     state = dict(listing.cursor or {})
+                if connector_id in ("google.calendar", "microsoft.calendar"):
+                    return _apply_calendar_delta(
+                        conn, connector_id, listing, original, state
+                    )
             elif connector_id in ("google.calendar", "microsoft.calendar"):
                 original = dict(state)
                 listing = spec.sync(moment, token, opener, state, limit=limit)
