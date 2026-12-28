@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- Connector adapters (#83, slice D): a Microsoft Graph `@odata.nextLink`,
+  `@odata.deltaLink` or stored delta link is followed only when it is an
+  `https://graph.microsoft.com/…` URL — `ctx.http` attaches the connector bearer
+  token to the URL it is given — so a foreign host, `http://`, userinfo, a port
+  or a value that is not a URL is a mapped `provider_error` before any request,
+  in the adapter and in the retained legacy fallback. T2.
+
+- Connector adapters (#83, slice D): `microsoft.mail` runs through the adapter
+  protocol with the pre-protocol requests, items, stored delta link and caller
+  clock, its `list_messages` action now has a host handler, its listing declares
+  the page cap instead of reporting a truncated mailbox as complete, an expired
+  delta link resyncs from the initial URL once, and a malformed provider
+  continuation or page is a mapped `provider_error`. T2.
+
 - Connector adapters (#83, slice D): `google.gmail` runs through the adapter
   protocol with the pre-protocol requests, items and caller clock, its
   `list_messages` action now has a host handler, its listing declares the page

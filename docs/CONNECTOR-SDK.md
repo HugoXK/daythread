@@ -240,9 +240,10 @@ The host injects `ConnectorContext`:
 
 Adapters are trusted in-process code for this slice: `ctx.http` attaches the
 connector's Bearer token to the URL the adapter supplies, and `ctx.conn`/`home`
-expose host storage. Ten first-party adapters are registered today:
-`github.notifications`, `google.gmail`, the two deterministic mocks `mock.gcal`
-and `mock.gmail`, and the six local adapters `local.ics`, `local.maildir`,
+expose host storage. Eleven first-party adapters are registered today:
+`github.notifications`, `google.gmail`, `microsoft.mail`, the two deterministic
+mocks `mock.gcal` and `mock.gmail`, and the six local adapters `local.ics`,
+`local.maildir`,
 `local.files`, `local.rss`, `local.weather` and `local.git`. The GitHub adapter
 calls hardcoded `api.github.com` URLs plus the
 `_github_next_url` host check; the local adapters read only the absolute path
@@ -275,7 +276,12 @@ ten-message detail budget. The host propagates that declaration into
 message detail budget. Its
 `next_cursor` is reported for the protocol and the harness; the host neither
 persists nor returns it, so a page-capped pass restarts at page one like
-`github.notifications`. The remaining 7 of 17 built-ins keep their current
+`github.notifications`. `microsoft.mail` (`list_messages`, `create_draft`,
+`send`) follows the same dispatch on the Graph delta walk: the item mapping, the
+stored `mail_delta` link and the caller's clock are the ones the connector
+shipped, an expired delta link (410 Gone) resyncs from the initial URL once, and
+its result declares the page cap instead of reporting a truncated mailbox as
+complete. The remaining 6 of 17 built-ins keep their current
 dispatch until later slices. Adapter lookup happens
 at dispatch time and an adapter that cannot be loaded is refused before any
 provider request.
@@ -294,7 +300,13 @@ network adapter does not copy them per provider:
 
 `connectors._quote_param(value, safe="/")` gives an adapter the host's exact
 `urllib.parse.quote` encoding, so an adapter builds byte-identical URLs without
-importing `urllib` itself. `github.notifications` delegates its webhook
+importing `urllib` itself. `connectors._graph_url(value)` is the Microsoft Graph
+counterpart of `_github_next_url`: `ctx.http` attaches the connector bearer token
+to whatever URL it is given, so an `@odata.nextLink`, an `@odata.deltaLink` or a
+stored delta link is followed only when it is an `https://graph.microsoft.com/…`
+URL, and a foreign host, `http://`, userinfo, a port or a value that is not a URL
+at all is a mapped `provider_error` before any request is made.
+`github.notifications` delegates its webhook
 verification and its health probe to these helpers with unchanged behaviour.
 
 ### Declared caps and the host result

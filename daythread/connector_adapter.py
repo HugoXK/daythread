@@ -1055,6 +1055,174 @@ class GoogleGmailAdapter(ConnectorAdapter):
         return _probe_health(self.connector_id, ctx, self.HEALTH_URL)
 
 
+class MicrosoftMailAdapter(ConnectorAdapter):
+    """The ``microsoft.mail`` built-in routed through the protocol.
+
+    The delta walk, the item mapping and the stored delta link are the ones the
+    connector shipped before this slice; the pass now declares the page cap it
+    can hit instead of reporting a truncated mailbox as complete, and a
+    continuation the provider sent that is not a usable link is a mapped
+    provider error rather than a page dropped in silence.
+    """
+
+    connector_id = "microsoft.mail"
+    ACTIONS = ("list_messages", "create_draft", "send")
+    LIST_URL = (
+        "https://graph.microsoft.com/v1.0/me/messages/delta?$top=10"
+        "&$select=id,from,subject,bodyPreview,receivedDateTime"
+    )
+    HEALTH_URL = (
+        "https://graph.microsoft.com/v1.0/me/messages/delta?$top=1&$select=id"
+    )
+    DRAFTS_URL = "https://graph.microsoft.com/v1.0/me/messages"
+    SEND_URL = "https://graph.microsoft.com/v1.0/me/sendMail"
+    DELTA_KEY = "mail_delta"
+
+    def manifest(self) -> Dict[str, Any]:
+        from . import connectors as host
+
+        # A copy, not the registry object: a mutated declaration in an adapter
+        # can never change what the host publishes.
+        return copy.deepcopy(host.manifest(self.connector_id))
+
+    def action_names(self) -> List[str]:
+        return list(self.ACTIONS)
+
+    def sync(self, ctx: ConnectorContext, cursor: Dict[str, Any]) -> SyncResult:
+        state = dict(cursor or {})
+        try:
+            return self._walk(ctx, state)
+        except ProviderError as exc:
+            # Graph answers an expired delta link with 410 Gone, and the legacy
+            # pass dropped the stored link and walked the initial URL again.
+            # One retry only: a provider that keeps answering 410 must surface.
+            if state.get(self.DELTA_KEY) and (
+                "410" in str(exc) or "resync" in str(exc).lower()
+            ):
+                state.pop(self.DELTA_KEY, None)
+                return self._walk(ctx, state)
+            raise
+
+    def _walk(self, ctx: ConnectorContext, state: Dict[str, Any]) -> SyncResult:
+        from . import connectors as host
+
+        # The injected clock's value, not ctx.now(): the legacy pass stamps a
+        # message that carries no receivedDateTime with the caller's moment.
+        now = ctx.clock()
+        items: List[Dict[str, Any]] = []
+        pages = 0
+        next_cursor: Optional[str] = None
+        # A stored link is provider-controlled text too: it is validated before
+        # it becomes a request, exactly like a link in a fresh answer.
+        stored = state.get(self.DELTA_KEY)
+        url = self.LIST_URL if stored is None else host._graph_url(stored)
+        while True:
+            data = _json_object(ctx.http(url), "microsoft.mail delta page")
+            pages += 1
+            # A missing key is an empty mailbox; a key the provider sent that is
+            # not a list (including an explicit null) is a malformed answer,
+            # never an empty page that looks like the end of the feed.
+            batch = data.get("value", [])
+            if not isinstance(batch, list):
+                raise ProviderError(
+                    "provider returned a malformed microsoft.mail delta page"
+                )
+            for message in batch:
+                record = _json_object(message, "microsoft.mail message")
+                if record.get("@removed"):
+                    continue
+                items.append(self._item(record, now))
+            delta = data.get("@odata.deltaLink")
+            if delta is not None:
+                state[self.DELTA_KEY] = host._graph_url(delta)
+            following = _continuation(data, "@odata.nextLink", self.connector_id)
+            if following is None:
+                break
+            # The bearer token travels with this URL, so a link on any host other
+            # than graph.microsoft.com is a mapped error, never a request.
+            following = host._graph_url(following)
+            if pages >= host.MAX_PAGES:
+                next_cursor = following
+                break
+            url = following
+        capped = next_cursor is not None
+        return SyncResult(
+            items,
+            complete=not capped,
+            capped=capped,
+            pages=pages,
+            cap_reason="pages" if capped else None,
+            cap_limit=host.MAX_PAGES if capped else None,
+            cursor=state,
+            next_cursor=next_cursor,
+        )
+
+    def _item(self, record: Dict[str, Any], now: datetime) -> Dict[str, Any]:
+        sender = _json_object(record.get("from") or {}, "microsoft.mail sender")
+        address = _json_object(
+            sender.get("emailAddress") or {}, "microsoft.mail sender address"
+        )
+        return {
+            "kind": "message",
+            "external_id": str(record.get("id", "")),
+            "payload": {
+                "sender": address.get("address", ""),
+                "subject": record.get("subject", ""),
+                "snippet": record.get("bodyPreview", ""),
+                "body": record.get("bodyPreview", ""),
+                "ts": record.get("receivedDateTime") or now.isoformat(),
+            },
+        }
+
+    def action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        if name not in self.ACTIONS:
+            raise ValidationError(
+                "unknown action {} for {} (available: {})".format(
+                    name, self.connector_id, ", ".join(self.ACTIONS)
+                )
+            )
+        if not isinstance(args, dict):
+            raise ValidationError("arguments must be an object")
+        if name == "list_messages":
+            if ctx.conn is None:
+                raise ValidationError(
+                    "connector {} list_messages requires a database connection".format(
+                        self.connector_id
+                    )
+                )
+            items = host.list_items(ctx.conn, self.connector_id, kind="message")
+            return {"items": items, "count": len(items)}
+        # The Graph message body is the shape the pre-adapter handler posted, so
+        # a draft or a send carries byte-identical bytes.
+        to = str(args.get("to", "")).strip()
+        if not to:
+            raise ValidationError("to is required")
+        message = {
+            "subject": str(args.get("subject", "")),
+            "body": {"contentType": "Text", "content": str(args.get("body", ""))},
+            "toRecipients": [{"emailAddress": {"address": to}}],
+        }
+        if name == "create_draft":
+            return ctx.http(self.DRAFTS_URL, method="POST", body=message)
+        return ctx.http(
+            self.SEND_URL,
+            method="POST",
+            body={"message": message, "saveToSentItems": True},
+        )
+
+    def verify_webhook(
+        self, ctx: ConnectorContext, headers: Any, body: bytes
+    ) -> Dict[str, Any]:
+        return _verify_signed_delivery(self.connector_id, ctx, headers, body)
+
+    def health(self, ctx: ConnectorContext) -> Dict[str, Any]:
+        return _probe_health(self.connector_id, ctx, self.HEALTH_URL)
+
+
 _ADAPTERS: Dict[str, ConnectorAdapter] = {}
 
 
@@ -1086,3 +1254,4 @@ register_adapter(LocalGitAdapter())
 register_adapter(MockGcalAdapter())
 register_adapter(MockGmailAdapter())
 register_adapter(GoogleGmailAdapter())
+register_adapter(MicrosoftMailAdapter())
