@@ -271,6 +271,23 @@ built-ins keep their current dispatch until later slices. Adapter lookup happens
 at dispatch time and an adapter that cannot be loaded is refused before any
 provider request.
 
+### Shared seam helpers
+
+Four provider-agnostic helpers live in `daythread/connector_adapter.py` so a
+network adapter does not copy them per provider:
+
+| Helper | Contract |
+|---|---|
+| `_verify_signed_delivery(connector_id, ctx, headers, body)` | Verifies the documented signed envelope and returns `{connector, event, delivery_id, verified, payload}`; only `connector` differs per provider, and a delivery that does not verify emits no event. |
+| `_probe_health(connector_id, ctx, url, extra_headers=None)` | Probes one provider URL and returns the structured health status above; it never raises on a provider failure. |
+| `_json_object(payload, what)` | Returns the payload when the provider answered with a JSON object and maps anything else to `provider_error`. |
+| `_continuation(payload, field, connector_id)` | Returns the provider continuation token, `None` when the feed ended, and `provider_error` when the provider sent a field that is not a usable string token. |
+
+`connectors._quote_param(value, safe="/")` gives an adapter the host's exact
+`urllib.parse.quote` encoding, so an adapter builds byte-identical URLs without
+importing `urllib` itself. `github.notifications` delegates its webhook
+verification and its health probe to these helpers with unchanged behaviour.
+
 ## Conformance harness and `dt connector test`
 
 `daythread/connector_conformance.py` is the offline harness behind
