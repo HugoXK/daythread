@@ -1426,6 +1426,12 @@ def _action_google_gmail_send(conn, home, token, args, opener=None):
     )
 
 
+def _action_google_gmail_list_messages(conn, home, token, args, opener=None):
+    """Return the messages the last sync stored; this action is local."""
+    items = list_items(conn, "google.gmail", kind="message")
+    return {"items": items, "count": len(items)}
+
+
 def _action_microsoft_calendar_create(conn, home, token, args, opener=None):
     title = str(args.get("title", "")).strip()
     start = str(args.get("start", "")).strip()
@@ -3227,6 +3233,7 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         description="Read unread Gmail and create drafts or send mail.",
         oauth_provider="google",
         action_handlers={
+            "list_messages": _action_google_gmail_list_messages,
             "create_draft": _action_google_gmail_draft,
             "send": _action_google_gmail_send,
         },

@@ -240,9 +240,9 @@ The host injects `ConnectorContext`:
 
 Adapters are trusted in-process code for this slice: `ctx.http` attaches the
 connector's Bearer token to the URL the adapter supplies, and `ctx.conn`/`home`
-expose host storage. Nine first-party adapters are registered today:
-`github.notifications`, the two deterministic mocks `mock.gcal` and
-`mock.gmail`, and the six local adapters `local.ics`, `local.maildir`,
+expose host storage. Ten first-party adapters are registered today:
+`github.notifications`, `google.gmail`, the two deterministic mocks `mock.gcal`
+and `mock.gmail`, and the six local adapters `local.ics`, `local.maildir`,
 `local.files`, `local.rss`, `local.weather` and `local.git`. The GitHub adapter
 calls hardcoded `api.github.com` URLs plus the
 `_github_next_url` host check; the local adapters read only the absolute path
@@ -266,8 +266,15 @@ implementation. A local adapter refuses a configured path containing `..` before
 any reader runs, and the existing connect/sync symlink and special-file checks
 still run before a read. `mock.gcal` (`list_events`, `write_note`) and
 `mock.gmail` (`list_messages`) follow the same dispatch with registry items and
-an unchanged cursor; read actions answer from the mirror. The remaining 8 of 17
-built-ins keep their current dispatch until later slices. Adapter lookup happens
+an unchanged cursor; read actions answer from the mirror. `google.gmail`
+(`list_messages`, `create_draft`, `send`) follows the same dispatch: the list
+walk, the per-message metadata read, the item mapping and the caller's clock are
+the ones the connector shipped, and its result declares the page cap and the
+ten-message detail budget instead of reporting a truncated pass as complete. Its
+`next_cursor` is reported for the protocol and the harness; the host neither
+persists nor returns it, so a page-capped pass restarts at page one like
+`github.notifications`. The remaining 7 of 17 built-ins keep their current
+dispatch until later slices. Adapter lookup happens
 at dispatch time and an adapter that cannot be loaded is refused before any
 provider request.
 

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Connector adapters (#83, slice D): `google.gmail` runs through the adapter
+  protocol with the pre-protocol requests, items and caller clock, its
+  `list_messages` action now has a host handler, its listing declares the page
+  cap and the ten-message detail budget instead of reporting a truncated pass as
+  complete, and a malformed provider continuation is a mapped `provider_error`.
+  T2.
+
 - Connector adapters (#83, slice D): the signed-webhook envelope, the health
   probe, the JSON-object guard and the continuation-cursor reader are shared
   seam helpers in `daythread/connector_adapter.py` instead of being copied per

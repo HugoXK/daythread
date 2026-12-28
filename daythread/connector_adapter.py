@@ -875,6 +875,186 @@ class MockGmailAdapter(_OfflineMockAdapter):
         return {"items": items, "count": len(items)}
 
 
+class GoogleGmailAdapter(ConnectorAdapter):
+    """The ``google.gmail`` built-in routed through the protocol.
+
+    The list walk, the per-message metadata read and the item mapping are the
+    ones the connector shipped before this slice; the result declares the two
+    bounds it can hit — the page cap and the ten-message detail budget — instead
+    of reporting a truncated pass as complete, and a continuation the provider
+    sent that is not a usable token is a mapped provider error rather than a
+    truncated inbox.
+    """
+
+    connector_id = "google.gmail"
+    ACTIONS = ("list_messages", "create_draft", "send")
+    LIST_URL = (
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+        "?maxResults=10&q=is%3Aunread"
+    )
+    DETAIL_URL = (
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages/{}"
+        "?format=metadata&metadataHeaders=From&metadataHeaders=Subject"
+    )
+    HEALTH_URL = (
+        "https://gmail.googleapis.com/gmail/v1/users/me/messages"
+        "?maxResults=1&q=is%3Aunread"
+    )
+    DRAFTS_URL = "https://gmail.googleapis.com/gmail/v1/users/me/drafts"
+    SEND_URL = "https://gmail.googleapis.com/gmail/v1/users/me/messages/send"
+    DETAIL_LIMIT = 10
+
+    def manifest(self) -> Dict[str, Any]:
+        from . import connectors as host
+
+        # A copy, not the registry object: a mutated declaration in an adapter
+        # can never change what the host publishes.
+        return copy.deepcopy(host.manifest(self.connector_id))
+
+    def action_names(self) -> List[str]:
+        return list(self.ACTIONS)
+
+    def sync(self, ctx: ConnectorContext, cursor: Dict[str, Any]) -> SyncResult:
+        from . import connectors as host
+
+        state = dict(cursor or {})
+        # The injected clock's value, not ctx.now(): the legacy pass stamps a
+        # message that carries no internalDate with the caller's moment.
+        now = ctx.clock()
+        messages: List[Any] = []
+        pages = 0
+        page_token: Optional[str] = None
+        next_cursor: Optional[str] = None
+        while True:
+            url = self.LIST_URL
+            if page_token:
+                url += "&pageToken={}".format(host._quote_param(page_token))
+            listing = _json_object(ctx.http(url), "google.gmail message list")
+            pages += 1
+            # A missing key is an empty inbox; a key the provider sent that is
+            # not a list (including an explicit null) is a malformed answer,
+            # never an empty page that looks like the end of the feed.
+            batch = listing.get("messages", [])
+            if not isinstance(batch, list):
+                raise ProviderError(
+                    "provider returned a malformed google.gmail message list"
+                )
+            messages.extend(batch)
+            page_token = _continuation(listing, "nextPageToken", self.connector_id)
+            if page_token is None:
+                break
+            if pages >= host.MAX_PAGES:
+                next_cursor = page_token
+                break
+        items: List[Dict[str, Any]] = []
+        for message in messages[: self.DETAIL_LIMIT]:
+            record = _json_object(message, "google.gmail message")
+            message_id = str(record.get("id", ""))
+            if not message_id:
+                continue
+            detail = _json_object(
+                ctx.http(self.DETAIL_URL.format(host._quote_param(message_id))),
+                "google.gmail message detail",
+            )
+            items.append(self._item(detail, message_id, now))
+        page_capped = next_cursor is not None
+        detail_capped = len(messages) > self.DETAIL_LIMIT
+        capped = page_capped or detail_capped
+        return SyncResult(
+            items,
+            complete=not capped,
+            capped=capped,
+            pages=pages,
+            cap_reason=(
+                "pages"
+                if page_capped
+                else ("messages" if detail_capped else None)
+            ),
+            cap_limit=(
+                host.MAX_PAGES
+                if page_capped
+                else (self.DETAIL_LIMIT if detail_capped else None)
+            ),
+            cursor=state,
+            next_cursor=next_cursor,
+        )
+
+    def _item(
+        self, detail: Dict[str, Any], message_id: str, now: datetime
+    ) -> Dict[str, Any]:
+        payload = _json_object(
+            detail.get("payload") or {}, "google.gmail message payload"
+        )
+        raw_headers = payload.get("headers", [])
+        if not isinstance(raw_headers, list):
+            raise ProviderError(
+                "provider returned malformed google.gmail message headers"
+            )
+        headers: Dict[str, Any] = {}
+        for header in raw_headers:
+            record = _json_object(header, "google.gmail message header")
+            headers[str(record.get("name") or "").lower()] = record.get("value", "")
+        timestamp = now.isoformat()
+        internal = detail.get("internalDate")
+        if internal:
+            try:
+                timestamp = datetime.fromtimestamp(
+                    int(internal) / 1000.0, tz=timezone.utc
+                ).isoformat()
+            except (TypeError, ValueError, OSError):
+                pass
+        return {
+            "kind": "message",
+            "external_id": message_id,
+            "payload": {
+                "sender": headers.get("from", ""),
+                "subject": headers.get("subject", ""),
+                "snippet": detail.get("snippet", ""),
+                "body": detail.get("snippet", ""),
+                "ts": timestamp,
+            },
+        }
+
+    def action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        if name not in self.ACTIONS:
+            raise ValidationError(
+                "unknown action {} for {} (available: {})".format(
+                    name, self.connector_id, ", ".join(self.ACTIONS)
+                )
+            )
+        if not isinstance(args, dict):
+            raise ValidationError("arguments must be an object")
+        if name == "list_messages":
+            if ctx.conn is None:
+                raise ValidationError(
+                    "connector {} list_messages requires a database connection".format(
+                        self.connector_id
+                    )
+                )
+            items = host.list_items(ctx.conn, self.connector_id, kind="message")
+            return {"items": items, "count": len(items)}
+        # The raw RFC 822 message is encoded by the host helper the pre-adapter
+        # handler used, so a draft or a send carries byte-identical bytes.
+        raw = host._raw_email(args)
+        if name == "create_draft":
+            return ctx.http(
+                self.DRAFTS_URL, method="POST", body={"message": {"raw": raw}}
+            )
+        return ctx.http(self.SEND_URL, method="POST", body={"raw": raw})
+
+    def verify_webhook(
+        self, ctx: ConnectorContext, headers: Any, body: bytes
+    ) -> Dict[str, Any]:
+        return _verify_signed_delivery(self.connector_id, ctx, headers, body)
+
+    def health(self, ctx: ConnectorContext) -> Dict[str, Any]:
+        return _probe_health(self.connector_id, ctx, self.HEALTH_URL)
+
+
 _ADAPTERS: Dict[str, ConnectorAdapter] = {}
 
 
@@ -905,3 +1085,4 @@ register_adapter(LocalWeatherAdapter())
 register_adapter(LocalGitAdapter())
 register_adapter(MockGcalAdapter())
 register_adapter(MockGmailAdapter())
+register_adapter(GoogleGmailAdapter())
