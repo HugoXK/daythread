@@ -1,5 +1,7 @@
 """Connector SDK: manifests, mock providers, OAuth providers, and sync."""
 
+# Calendar delta sync applies moves and cancellations atomically via _apply_calendar_delta.
+
 from __future__ import annotations
 
 import base64
