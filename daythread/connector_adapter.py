@@ -178,6 +178,133 @@ def _header(headers: Any, name: str) -> Optional[str]:
     return None
 
 
+def _verify_signed_delivery(
+    connector_id: str, ctx: ConnectorContext, headers: Any, body: bytes
+) -> Dict[str, Any]:
+    """Verify the documented generic signed delivery and return its event.
+
+    Every network adapter verifies the same documented envelope — an HMAC over
+    ``<timestamp>.<body>`` in ``X-Daythread-Signature`` against the injected
+    clock and ``ctx.webhook_secret`` — so the check lives here instead of being
+    copied per provider.  Only the ``connector`` field of the returned event
+    differs, and a delivery that does not verify emits no event at all.
+    """
+    secret = ctx.webhook_secret
+    if not secret:
+        raise InvalidWebhookSignature("webhook secret is not configured")
+    if not isinstance(body, (bytes, bytearray)):
+        raise ValidationError("webhook body must be bytes")
+    raw = bytes(body)
+    timestamp = _header(headers, TIMESTAMP_HEADER)
+    signature = _header(headers, SIGNATURE_HEADER)
+    if not timestamp or not signature:
+        raise InvalidWebhookSignature("webhook signature headers are missing")
+    # Header values are attacker-controlled. Keep parsing strictly ASCII:
+    # int() accepts non-ASCII decimal digits, and compare_digest raises on
+    # non-ASCII strings; both must map to invalid_signature, never leak a
+    # raw TypeError/UnicodeEncodeError to the caller.
+    if not timestamp.isascii() or not timestamp.isdigit():
+        raise InvalidWebhookSignature("webhook timestamp is malformed")
+    try:
+        moment = int(timestamp)
+    except (TypeError, ValueError):
+        raise InvalidWebhookSignature("webhook timestamp is malformed") from None
+    if abs(int(ctx.now().timestamp()) - moment) > WEBHOOK_MAX_AGE:
+        raise InvalidWebhookSignature("webhook timestamp is outside the allowed window")
+    digest = hmac.new(
+        str(secret).encode("utf-8"),
+        timestamp.encode("ascii") + b"." + raw,
+        hashlib.sha256,
+    ).hexdigest()
+    expected = (WEBHOOK_SIGNATURE_PREFIX + digest).encode("ascii")
+    try:
+        actual = signature.encode("utf-8")
+    except (AttributeError, TypeError, UnicodeError):
+        raise InvalidWebhookSignature("webhook signature does not verify") from None
+    if not hmac.compare_digest(actual, expected):
+        raise InvalidWebhookSignature("webhook signature does not verify")
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        raise ValidationError("webhook payload is not valid JSON") from None
+    if not isinstance(payload, dict):
+        raise ValidationError("webhook payload must be a JSON object")
+    event_name = _header(headers, "X-Daythread-Event") or str(
+        payload.get("event") or "notification"
+    )
+    delivery_id = _header(headers, "X-Daythread-Delivery") or payload.get(
+        "delivery_id"
+    )
+    return {
+        "connector": connector_id,
+        "event": event_name,
+        "delivery_id": str(delivery_id) if delivery_id is not None else None,
+        "verified": True,
+        "payload": payload,
+    }
+
+
+def _probe_health(
+    connector_id: str,
+    ctx: ConnectorContext,
+    url: str,
+    extra_headers: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
+    """Probe one provider URL and report a structured status; never raises."""
+    checked_at = ctx.now().isoformat()
+    try:
+        ctx.http(url, extra_headers=extra_headers)
+    except DaythreadError as exc:
+        return {
+            "ok": False,
+            "connector": connector_id,
+            "status": "unhealthy",
+            "checked_at": checked_at,
+            "error": {
+                "code": exc.code,
+                "retryable": bool(exc.retryable),
+                "message": str(exc),
+            },
+        }
+    return {
+        "ok": True,
+        "connector": connector_id,
+        "status": "healthy",
+        "checked_at": checked_at,
+    }
+
+
+def _json_object(payload: Any, what: str) -> Dict[str, Any]:
+    """A provider answer that must be a JSON object, mapped when it is not."""
+    if not isinstance(payload, dict):
+        raise ProviderError("provider returned a malformed {} payload".format(what))
+    return payload
+
+
+def _continuation(
+    payload: Dict[str, Any], field: str, connector_id: str
+) -> Optional[str]:
+    """The provider continuation token, or ``None`` when the feed ended.
+
+    A field the provider sent that is not a usable string token is a malformed
+    cursor: following it would ask for a page the provider never meant, and
+    dropping it would look like the end of the feed, so it surfaces as the
+    mapped provider error instead of a silent truncation.
+    """
+    if field not in payload:
+        return None
+    value = payload[field]
+    if value is None:
+        return None
+    if not isinstance(value, str) or not value.strip():
+        raise ProviderError(
+            "provider returned a malformed {} continuation for {}".format(
+                field, connector_id
+            )
+        )
+    return value
+
+
 class GitHubNotificationsAdapter(ConnectorAdapter):
     """The ``github.notifications`` built-in routed through the protocol.
 
@@ -327,87 +454,17 @@ class GitHubNotificationsAdapter(ConnectorAdapter):
     def verify_webhook(
         self, ctx: ConnectorContext, headers: Any, body: bytes
     ) -> Dict[str, Any]:
-        secret = ctx.webhook_secret
-        if not secret:
-            raise InvalidWebhookSignature("webhook secret is not configured")
-        if not isinstance(body, (bytes, bytearray)):
-            raise ValidationError("webhook body must be bytes")
-        raw = bytes(body)
-        timestamp = _header(headers, TIMESTAMP_HEADER)
-        signature = _header(headers, SIGNATURE_HEADER)
-        if not timestamp or not signature:
-            raise InvalidWebhookSignature("webhook signature headers are missing")
-        # Header values are attacker-controlled. Keep parsing strictly ASCII:
-        # int() accepts non-ASCII decimal digits, and compare_digest raises on
-        # non-ASCII strings; both must map to invalid_signature, never leak a
-        # raw TypeError/UnicodeEncodeError to the caller.
-        if not timestamp.isascii() or not timestamp.isdigit():
-            raise InvalidWebhookSignature("webhook timestamp is malformed")
-        try:
-            moment = int(timestamp)
-        except (TypeError, ValueError):
-            raise InvalidWebhookSignature("webhook timestamp is malformed") from None
-        if abs(int(ctx.now().timestamp()) - moment) > WEBHOOK_MAX_AGE:
-            raise InvalidWebhookSignature("webhook timestamp is outside the allowed window")
-        digest = hmac.new(
-            str(secret).encode("utf-8"),
-            timestamp.encode("ascii") + b"." + raw,
-            hashlib.sha256,
-        ).hexdigest()
-        expected = (WEBHOOK_SIGNATURE_PREFIX + digest).encode("ascii")
-        try:
-            actual = signature.encode("utf-8")
-        except (AttributeError, TypeError, UnicodeError):
-            raise InvalidWebhookSignature("webhook signature does not verify") from None
-        if not hmac.compare_digest(actual, expected):
-            raise InvalidWebhookSignature("webhook signature does not verify")
-        try:
-            payload = json.loads(raw.decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
-            raise ValidationError("webhook payload is not valid JSON") from None
-        if not isinstance(payload, dict):
-            raise ValidationError("webhook payload must be a JSON object")
-        event_name = _header(headers, "X-Daythread-Event") or str(
-            payload.get("event") or "notification"
-        )
-        delivery_id = _header(headers, "X-Daythread-Delivery") or payload.get(
-            "delivery_id"
-        )
-        return {
-            "connector": self.connector_id,
-            "event": event_name,
-            "delivery_id": str(delivery_id) if delivery_id is not None else None,
-            "verified": True,
-            "payload": payload,
-        }
+        return _verify_signed_delivery(self.connector_id, ctx, headers, body)
 
     def health(self, ctx: ConnectorContext) -> Dict[str, Any]:
         from . import connectors as host
 
-        checked_at = ctx.now().isoformat()
-        try:
-            ctx.http(
-                host.GITHUB_API + "/notifications?all=false&per_page=1",
-                extra_headers=host.GITHUB_HEADERS,
-            )
-        except DaythreadError as exc:
-            return {
-                "ok": False,
-                "connector": self.connector_id,
-                "status": "unhealthy",
-                "checked_at": checked_at,
-                "error": {
-                    "code": exc.code,
-                    "retryable": bool(exc.retryable),
-                    "message": str(exc),
-                },
-            }
-        return {
-            "ok": True,
-            "connector": self.connector_id,
-            "status": "healthy",
-            "checked_at": checked_at,
-        }
+        return _probe_health(
+            self.connector_id,
+            ctx,
+            host.GITHUB_API + "/notifications?all=false&per_page=1",
+            extra_headers=host.GITHUB_HEADERS,
+        )
 
 
 class _LocalAdapter(ConnectorAdapter):

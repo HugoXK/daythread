@@ -144,6 +144,16 @@ def _adapter_context(
     )
 
 
+def _quote_param(value: Any, safe: str = "/") -> str:
+    """Percent-encode one provider query/path value for the adapter seam.
+
+    An adapter owns the provider request shape but never imports ``urllib``, so
+    the encoding helper stays here and keeps ``quote``'s exact semantics: the
+    URL an adapter builds is byte-identical to the one the legacy pass built.
+    """
+    return quote(str(value), safe=safe)
+
+
 def _spend_governed_slot() -> Optional[Dict[str, Any]]:
     """Spend one slot of the bound lease, if any.
 
