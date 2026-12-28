@@ -2371,7 +2371,10 @@ and needs no connected row (`--json` also works before `connector`). For
 `local.git` the transport-only cases are replaced by `sync_local`, which runs
 one pass against a temporary fixture and never calls the stub; for `mock.gcal`
 and `mock.gmail` they are replaced by `sync_offline` (one deterministic pass,
-no stub call, cursor unchanged) and a healthy `health`. An id with no adapter or
+no stub call, cursor unchanged) and a healthy `health`. `google.gmail` runs the
+full transport case set against its registered provider fixture (a two-page list
+walk with one metadata read per message, a single-pass quota probe, a failing
+provider and a malformed continuation). An id with no adapter or
 no conformance fixture fails closed with `adapter_load`. Exit `0` only when
 every case passes; otherwise exit `1`
 and each failed case is named with its reason. See `docs/CONNECTOR-SDK.md` for
@@ -2739,22 +2742,24 @@ whether a later sync continues it:
 - `document_cap` - `local.files` stopped at its 500-document cap. `cap_resumes`
   is false; split the directory.
 - `pages` - a page walk stopped at its page constant: `github.notifications`
-  uses `GITHUB_MAX_PAGES` (3 pages of 50 threads). `cap_resumes` is false: the
-  next sync starts again at page one, so raising `connector.max_items` cannot
-  reach the tail. `cap_limit` is the page count.
-- `messages` - a walk stopped at its message detail budget: the pass spends one
-  metadata read per message, so the ids past the budget stay unindexed.
-  `cap_resumes` is false: the next sync starts again at the newest unread
-  message, so raising `connector.max_items` cannot reach the tail. `cap_limit`
-  is the budget.
+  uses `GITHUB_MAX_PAGES` (3 pages of 50 threads) and `google.gmail` uses
+  `MAX_PAGES` (5 pages of the unread list). `cap_resumes` is false: the next
+  sync starts again at page one, so raising `connector.max_items` cannot reach
+  the tail. `cap_limit` is the page count.
+- `messages` - a walk stopped at its message detail budget: `google.gmail`
+  spends one metadata read per message and stops at ten, so the ids past the
+  budget stay unindexed. `cap_resumes` is false: the next sync starts again at
+  the newest unread message, so raising `connector.max_items` cannot reach the
+  tail. `cap_limit` is the budget.
 - `provider` - the provider advertised a next page the connector may not follow
   (a next link on a foreign host). `cap_resumes` is false and `cap_limit` is
   null: no ceiling of ours is the reason the tail is unindexed.
 
 `cap_limit` carries the number that stopped the pass (`connector.max_items` for
-`window`, 5000 for `scan_budget`, 500 for `document_cap`, `GITHUB_MAX_PAGES` for
-`pages`, the budget for `messages`), except for `page`, where the provider's own
-paging decides and the number is null. All three rendered messages - the
+`window`, 5000 for `scan_budget`, 500 for `document_cap`, `GITHUB_MAX_PAGES` or
+`MAX_PAGES` for `pages`, 10 for `messages`), except for `page`, where the
+provider's own paging decides and the number is null. All three rendered
+messages - the
 tool summary, the `dt connector sync` line and the UI flash - word the cap from
 these fields, so a window cut never claims that the next sync will fetch the
 rest. `cap_hit` stays for compatibility.

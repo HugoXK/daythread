@@ -327,7 +327,8 @@ class ConnectorSyncDocsTest(unittest.TestCase):
         for reason in ("page", "window", "scan_budget", "document_cap", "pages",
                        "messages", "provider"):
             self.assertIn("`{}`".format(reason), section)
-        for bound in ("GITHUB_MAX_PAGES", "5000", "500", "connector.max_items"):
+        for bound in ("GITHUB_MAX_PAGES", "5000", "500", "10",
+                      "connector.max_items"):
             self.assertIn(bound, section)
         # A message budget is named as the budget that stopped the pass, not as
         # a window a later sync would drain.

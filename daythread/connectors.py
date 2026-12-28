@@ -1426,6 +1426,12 @@ def _action_google_gmail_send(conn, home, token, args, opener=None):
     )
 
 
+def _action_google_gmail_list_messages(conn, home, token, args, opener=None):
+    """Return the messages the last sync stored; this action is local."""
+    items = list_items(conn, "google.gmail", kind="message")
+    return {"items": items, "count": len(items)}
+
+
 def _action_microsoft_calendar_create(conn, home, token, args, opener=None):
     title = str(args.get("title", "")).strip()
     start = str(args.get("start", "")).strip()
@@ -3227,6 +3233,7 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         description="Read unread Gmail and create drafts or send mail.",
         oauth_provider="google",
         action_handlers={
+            "list_messages": _action_google_gmail_list_messages,
             "create_draft": _action_google_gmail_draft,
             "send": _action_google_gmail_send,
         },
@@ -4524,9 +4531,10 @@ def _sync(
     elif capped or (reconcile and len(listing) > len(items)):
         # A bound the listing itself declares - an adapter's page cap, its detail
         # budget, a legacy scan budget - hid rows this pass never stored, so the
-        # mirror must not look complete whether or not the spec reconciles. The
-        # engine slice alone is a cap only for a reconciling connector, whose
-        # deletions depend on it.
+        # mirror must not look complete whether or not the spec reconciles; the
+        # provider window or the engine slice may also hide rows this pass did
+        # not store. The engine slice alone is a cap only for a reconciling
+        # connector, whose deletions depend on it.
         cap_hit = True
     # Why the pass stopped short, in the vocabulary the consumers render: the
     # engine window (a later sync re-slices the same listing from the top), a
@@ -4603,8 +4611,9 @@ def cap_notice(result: Dict[str, Any]) -> str:
     render this, so a window cut can never be described as a page a later sync
     would resume: for ``local.files`` the walk restarts from the top, and the
     only way to index the tail is to raise the window. An adapter that knows its
-    own bound (the scan budget, the document cap, a page cap, a detail budget)
-    declares it on the listing, and that bound is the one named here.
+    own bound (the scan budget, the document cap, the page cap, the message
+    detail budget) declares it on the listing, and that bound is the one named
+    here.
     """
     reason = str(result.get("cap_reason") or "")
     limit = result.get("cap_limit")
@@ -4644,9 +4653,10 @@ def cap_notice(result: Dict[str, Any]) -> str:
         # A detail budget spends one metadata read per message, so the ids past
         # it stay unindexed and the next sync starts at the newest unread one.
         return (
-            "the {}-message detail budget stopped the pass; the next sync starts "
-            "at the newest unread message, so raising connector.max_items cannot "
-            "reach the rest".format(limit)
+            "the {}-message detail budget stopped the pass; the rest of the "
+            "inbox stays unindexed and the next sync starts at the newest "
+            "unread message, so raising connector.max_items cannot reach the "
+            "rest".format(limit)
         )
     if reason == "provider":
         return (
