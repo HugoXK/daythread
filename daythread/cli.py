@@ -5401,10 +5401,13 @@ def _connector(args: argparse.Namespace, conn, home: Path) -> None:
             connectors.clear_state(conn, args.id)
         result = connectors.sync(conn, args.id, home=home)
         _print_json(result) if args.as_json else print(
-            "synced {}: {} item(s), {} new{}".format(
+            "synced {}: {} item(s), {} new{}{}".format(
                 result["id"],
                 result["items"],
                 result["inserted"],
+                ", {} updated, {} removed".format(result.get("updated", 0), result.get("removed", 0))
+                if result.get("updated") or result.get("removed")
+                else "",
                 " ({})".format(connectors.cap_notice(result))
                 if result.get("cap_hit")
                 else "",

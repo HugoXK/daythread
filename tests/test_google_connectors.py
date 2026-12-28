@@ -120,7 +120,7 @@ class PaginatedMicrosoftOpener:
         return json.dumps(
             {
                 "value": [{"id": "ms-1", "subject": "First", "start": {"dateTime": "x"}}],
-                "@odata.nextLink": "https://graph.example/next",
+                "@odata.nextLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?token=next",
             }
         ).encode("utf-8")
 
@@ -165,13 +165,13 @@ class MicrosoftDeltaOpener:
             return json.dumps(
                 {
                     "value": [{"id": "ms-2", "subject": "Second", "start": {"dateTime": "x"}}],
-                    "@odata.deltaLink": "https://graph.example/delta2",
+                    "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?token=delta2",
                 }
             ).encode("utf-8")
         return json.dumps(
             {
                 "value": [{"id": "ms-1", "subject": "First", "start": {"dateTime": "x"}}],
-                "@odata.deltaLink": "https://graph.example/delta1",
+                "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/calendarView/delta?token=delta1",
             }
         ).encode("utf-8")
 
@@ -263,13 +263,13 @@ class GoogleConnectorTest(unittest.TestCase):
             NOW, {"access_token": "x"}, opener=opener, state=state
         )
         self.assertEqual(len(first), 1)
-        self.assertEqual(state["calendar_delta"], "https://graph.example/delta1")
+        self.assertEqual(state["calendar_delta"], "https://graph.microsoft.com/v1.0/me/calendarView/delta?token=delta1")
         second = connectors._sync_microsoft_calendar(
             NOW, {"access_token": "x"}, opener=opener, state=state
         )
         self.assertEqual(len(second), 1)
-        self.assertEqual(state["calendar_delta"], "https://graph.example/delta2")
-        self.assertEqual(opener.urls[1], "https://graph.example/delta1")
+        self.assertEqual(state["calendar_delta"], "https://graph.microsoft.com/v1.0/me/calendarView/delta?token=delta2")
+        self.assertEqual(opener.urls[1], "https://graph.microsoft.com/v1.0/me/calendarView/delta?token=delta1")
 
     def test_state_helpers(self):
         connectors.save_state(self.conn, "google.calendar", {"sync_token": "a"})

@@ -176,7 +176,7 @@ def _connector_notice(raw: str) -> Optional[Dict[str, Any]]:
     """
     parts = str(raw or "").split(":")
     if (
-        len(parts) in (5, 8)
+        len(parts) in (5, 8, 10)
         and parts[0] == "sync"
         and _CONNECTOR_ID.match(parts[1])
         and parts[2].isdigit()
@@ -190,7 +190,7 @@ def _connector_notice(raw: str) -> Optional[Dict[str, Any]]:
             "items": int(parts[3]),
             "cap_hit": parts[4] == "1",
         }
-        if len(parts) == 8:
+        if len(parts) >= 8:
             # The reason travels through the redirect: the page must word the
             # cap by the bound that stopped the pass, and only the sync knows it.
             if parts[5] not in ("0", "1") or not parts[6].isdigit():
@@ -200,6 +200,10 @@ def _connector_notice(raw: str) -> Optional[Dict[str, Any]]:
             notice["cap_resumes"] = parts[5] == "1"
             notice["cap_limit"] = int(parts[6]) or None
             notice["cap_reason"] = None if parts[7] == "-" else parts[7]
+        if len(parts) == 10:
+            if not all(re.fullmatch(r"[0-9]{1,10}", n) for n in parts[8:]):
+                return None
+            notice["updated"], notice["removed"] = map(int, parts[8:])
         return notice
     if len(parts) == 2 and parts[0] == "off" and _CONNECTOR_ID.match(parts[1]):
         return {"kind": "disconnect", "id": parts[1]}
@@ -2643,7 +2647,7 @@ def _make_handler(
                 elif action == "sync":
                     result = connectors.sync(conn, connector_id, home=home)
                     flash_cookie = (
-                        "{}={}:{}:{}:{}:{}:{}:{}:{}; Path=/ui; Max-Age=30; "
+                        "{}={}:{}:{}:{}:{}:{}:{}:{}:{}:{}; Path=/ui; Max-Age=30; "
                         "HttpOnly; SameSite=Strict".format(
                             _CONNECTOR_COOKIE,
                             "sync",
@@ -2654,6 +2658,8 @@ def _make_handler(
                             1 if result.get("cap_resumes") else 0,
                             int(result.get("cap_limit") or 0),
                             str(result.get("cap_reason") or "-"),
+                            int(result.get("updated") or 0),
+                            int(result.get("removed") or 0),
                         )
                     )
                 elif action == "disconnect":

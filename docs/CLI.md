@@ -2718,6 +2718,14 @@ raises `ConnectorLockTimeout` instead of attempting a second exchange.
   the next pass drains the rows after it in provider order instead of skipping
   them.
 
+Google and Microsoft calendar sync updates imported events by provider ID.
+The CLI and Connections report updated and removed counts when changes occur.
+Only explicit cancellations and provider removal markers delete imported rows.
+Missing events are retained, including on a fresh scan after cursor expiry.
+When a page limit stops a sync, run it again to resume. The final page
+advances the incremental cursor. If a saved page exceeds a newly lowered
+`connector.max_items`, restore the previous limit to finish the page.
+
 The sync result's `cap_hit` (also the parenthetical in `dt connector sync`) means
 rows were left unindexed; whether a later sync continues them depends on the
 bound that stopped the pass, which `cap_resumes` below says. A pass that stored

@@ -4579,6 +4579,10 @@ def connections_page(
                 from . import connectors
 
                 extra = " " + connectors.cap_notice(notice)
+            if notice.get("updated") or notice.get("removed"):
+                extra = " {} updated, {} removed.".format(
+                    int(notice.get("updated") or 0), int(notice.get("removed") or 0)
+                ) + extra
             notice_html = (
                 '<p class="conn-notice" role="status" data-sync-notice>'
                 "Synced <strong>{name}</strong>: {inserted} new of {items} "
