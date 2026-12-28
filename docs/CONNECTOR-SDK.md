@@ -270,7 +270,9 @@ an unchanged cursor; read actions answer from the mirror. `google.gmail`
 (`list_messages`, `create_draft`, `send`) follows the same dispatch: the list
 walk, the per-message metadata read, the item mapping and the caller's clock are
 the ones the connector shipped, and its result declares the page cap and the
-ten-message detail budget instead of reporting a truncated pass as complete. Its
+ten-message detail budget. The host propagates that declaration into
+`cap_hit`/`cap_reason`/`cap_limit`, and `cap_notice` names the page cap or the
+message detail budget. Its
 `next_cursor` is reported for the protocol and the harness; the host neither
 persists nor returns it, so a page-capped pass restarts at page one like
 `github.notifications`. The remaining 7 of 17 built-ins keep their current

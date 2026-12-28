@@ -414,6 +414,65 @@ class GoogleGmailAdapterTest(unittest.TestCase):
         self.assertEqual(result["items"], 3)
         self.assertEqual(result["inserted"], 3)
         self.assertEqual(len(opener.requests), 5)
+        self.assertFalse(result["cap_hit"])
+        self.assertIsNone(result["cap_reason"])
+        self.assertIsNone(result["cap_limit"])
+
+    def test_host_sync_reports_the_declared_page_cap(self):
+        def handler(url, method, call):
+            if "/messages/" in url:
+                return _message_detail(_message_id_from(url))
+            return {
+                "messages": [{"id": "msg-{}".format(call)}],
+                "nextPageToken": "page-{}".format(call + 1),
+            }
+
+        opener = RecordingOpener(handler)
+        with mock.patch.object(connectors, "_get_token", return_value=dict(TOKEN)):
+            result = connectors.sync(
+                self.conn,
+                CONNECTOR_ID,
+                now=NOW,
+                home=self.home,
+                opener=opener,
+            )
+        self.assertEqual(result["items"], connectors.MAX_PAGES)
+        self.assertTrue(result["cap_hit"])
+        self.assertEqual(result["cap_reason"], "pages")
+        self.assertEqual(result["cap_limit"], connectors.MAX_PAGES)
+        self.assertFalse(result["cap_resumes"])
+        notice = connectors.cap_notice(result)
+        self.assertIn("{}-page cap".format(connectors.MAX_PAGES), notice)
+        self.assertNotIn("GITHUB_MAX_PAGES", notice)
+        self.assertIn("raising connector.max_items cannot reach", notice)
+
+    def test_host_sync_reports_the_declared_message_budget(self):
+        def handler(url, method, call):
+            if "/messages/" in url:
+                return _message_detail(_message_id_from(url))
+            return {
+                "messages": [
+                    {"id": "msg-{}".format(index)} for index in range(12)
+                ]
+            }
+
+        opener = RecordingOpener(handler)
+        with mock.patch.object(connectors, "_get_token", return_value=dict(TOKEN)):
+            result = connectors.sync(
+                self.conn,
+                CONNECTOR_ID,
+                now=NOW,
+                home=self.home,
+                opener=opener,
+            )
+        self.assertEqual(result["items"], 10)
+        self.assertTrue(result["cap_hit"])
+        self.assertEqual(result["cap_reason"], "messages")
+        self.assertEqual(result["cap_limit"], 10)
+        self.assertFalse(result["cap_resumes"])
+        notice = connectors.cap_notice(result)
+        self.assertIn("10-message detail budget", notice)
+        self.assertIn("stays unindexed", notice)
 
     def test_host_sync_still_uses_the_legacy_seam_without_an_adapter(self):
         opener = RecordingOpener(_gmail_pages)

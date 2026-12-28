@@ -325,9 +325,10 @@ class ConnectorSyncDocsTest(unittest.TestCase):
         # remedy that cannot work: GitHub's page constant is not the window.
         section = self._connector_section()
         for reason in ("page", "window", "scan_budget", "document_cap", "pages",
-                       "provider"):
+                       "messages", "provider"):
             self.assertIn("`{}`".format(reason), section)
-        for bound in ("GITHUB_MAX_PAGES", "5000", "500", "connector.max_items"):
+        for bound in ("GITHUB_MAX_PAGES", "5000", "500", "10",
+                      "connector.max_items"):
             self.assertIn(bound, section)
 
     def test_connector_section_says_reset_clears_the_whole_sync_state(self):
