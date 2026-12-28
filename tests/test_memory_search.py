@@ -161,6 +161,11 @@ class SensitivityTest(SearchTestCase):
         payload = memory.hybrid_search(
             self.conn, "passport", include_sensitive=True, now=NOW
         )
+        # Encrypted objects do not match FTS text; filters still return the row.
+        self.assertEqual(payload["results"], [])
+        payload = memory.hybrid_search(
+            self.conn, "subject:maya", include_sensitive=True, now=NOW
+        )
         self.assertEqual([item["id"] for item in payload["results"]], [fact["id"]])
 
     def test_archived_facts_are_excluded_unless_requested(self):

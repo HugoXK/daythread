@@ -7,7 +7,7 @@ import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
-from daythread import crypto, identity, memory, privacy, relay, sync, syncops, tools
+from daythread import crypto, identity, memory, privacy, relay, sensitivity, sync, syncops, tools
 from daythread.cli import main as cli_main
 from daythread.db import connect, init_db, set_setting
 from daythread.errors import ProviderError
@@ -338,12 +338,28 @@ class DeltaSyncTest(unittest.TestCase):
         privacy.forget_subject(self.conn_a, "maya2", hard=True)
         self.conn_a.commit()
         memory.edit_fact(self.conn_b, live["id"], value=rival_value)
-        memory.edit_fact(self.conn_b, locked["id"], value="sk-live-dddddddddddddddd")
+        with self.assertRaises(sensitivity.DecryptionError):
+            memory.edit_fact(self.conn_b, locked["id"], value="sk-live-dddddddddddddddd")
         memory.edit_fact(self.conn_b, gone["id"], value=erased_value)
         self.push(self.conn_b, self.home_b)
         counts = self.pull(self.conn_a, self.home_a)
-        self.assertEqual(counts["conflicts"], 2)
+        self.assertEqual(counts["conflicts"], 1)
         self.assertEqual(counts["erased"], 1)
+        # A peer without the shared root key (#79) fails closed on the secret
+        # row; seed the gated row so the CLI withholding contract stays covered.
+        local_version = syncops.latest_version(self.conn_a, "facts", locked["id"])
+        conflict_id = "conflict-" + locked["id"][:12]
+        self.conn_a.execute(
+            "INSERT INTO sync_conflicts(id, entity_table, entity_id, op_id, device_id, "
+            "base_version, local_version, remote_version, payload_json, payload_hash, "
+            "reason, created_at) VALUES(?, 'facts', ?, ?, 'device-b', 0, ?, ?, ?, ?, "
+            "'rival_live', ?)",
+            (conflict_id, locked["id"], "op-" + conflict_id, local_version,
+             local_version + 1, json.dumps({"id": locked["id"], "sensitivity": "secret"}),
+             "hash-" + conflict_id, syncops.utc_now()),
+        )
+        self.conn_a.commit()
+        self.assertEqual(syncops.status(self.conn_a)["conflicts"], 2)
         base = [
             "--home", str(self.home_a),
             "--db", str(self.home_a / "db.sqlite"),
