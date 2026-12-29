@@ -315,6 +315,62 @@ def _graph_mail_fixture() -> NetworkFixture:
 register_fixture("microsoft.mail", _graph_mail_fixture)
 
 
+def _graph_calendar_event(event_id: str) -> Dict[str, Any]:
+    return {
+        "id": event_id,
+        "subject": "Conformance {}".format(event_id),
+        "start": {"dateTime": "2026-12-08T09:00:00Z"},
+        "end": {"dateTime": "2026-12-08T10:00:00Z"},
+    }
+
+
+def _graph_calendar_pages_transport() -> _StubTransport:
+    def handler(url, call):
+        if "skiptoken={}".format(PAGE_CURSOR) in url:
+            return _response({"value": [_graph_calendar_event("evt-3")]})
+        return _response(
+            {
+                "value": [
+                    _graph_calendar_event("evt-1"),
+                    _graph_calendar_event("evt-2"),
+                ],
+                "@odata.nextLink": (
+                    "https://graph.microsoft.com/v1.0/me/calendarView/delta"
+                    "?$skiptoken={}".format(PAGE_CURSOR)
+                ),
+            }
+        )
+
+    return _StubTransport(handler)
+
+
+def _graph_calendar_short_transport() -> _StubTransport:
+    return _StubTransport(
+        lambda url, _call: _response({"value": [_graph_calendar_event("evt-1")]})
+    )
+
+
+def _graph_calendar_malformed_transport() -> _StubTransport:
+    return _StubTransport(
+        lambda url, _call: _response(
+            {"value": [_graph_calendar_event("evt-1")], "@odata.nextLink": 12345}
+        )
+    )
+
+
+def _graph_calendar_fixture() -> NetworkFixture:
+    return NetworkFixture(
+        pages=_graph_calendar_pages_transport,
+        short=_graph_calendar_short_transport,
+        failing=_failing_transport,
+        malformed=_graph_calendar_malformed_transport,
+        short_calls=1,
+    )
+
+
+register_fixture("microsoft.calendar", _graph_calendar_fixture)
+
+
 def _context(
     adapter: connector_adapter.ConnectorAdapter,
     transport: _StubTransport,

@@ -2382,7 +2382,8 @@ full transport case set against its registered provider fixture (a two-page list
 walk with one metadata read per message, a single-pass quota probe, a failing
 provider and a malformed continuation), and so does `microsoft.mail` (a two-page
 Graph delta walk, one request per pass because Graph carries the whole message
-in the delta page, a failing provider and a malformed continuation). An id with
+in the delta page, a failing provider and a malformed continuation) and
+`microsoft.calendar` (the same two-page calendarView delta walk). An id with
 no adapter or
 no conformance fixture fails closed with `adapter_load`. Exit `0` only when
 every case passes; otherwise exit `1`

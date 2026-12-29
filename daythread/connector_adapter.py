@@ -43,7 +43,7 @@ import hashlib
 import hmac
 import json
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
@@ -82,6 +82,10 @@ class ConnectorContext:
     conn: Any = None
     home: Any = None
     webhook_secret: Optional[str] = None
+    #: The host's ``connector.max_items`` window for this pass. A calendar
+    #: adapter bounds its own pages with it: the host commits a calendar delta
+    #: through ``_apply_calendar_delta`` instead of slicing the listing.
+    max_items: int = 100
 
     def now(self) -> datetime:
         moment = self.clock()
@@ -1223,6 +1227,221 @@ class MicrosoftMailAdapter(ConnectorAdapter):
         return _probe_health(self.connector_id, ctx, self.HEALTH_URL)
 
 
+class MicrosoftCalendarAdapter(ConnectorAdapter):
+    """The ``microsoft.calendar`` built-in routed through the protocol.
+
+    The delta walk, the ``Prefer`` header, the initial date window, the change
+    mapping and the stored ``calendar_delta`` / ``calendar_page`` keys are the
+    ones the connector shipped; only the transport is now the injected
+    ``ctx.http`` seam. A continuation or delta link that is not on the
+    calendarView delta endpoint is a mapped provider error, never a request that
+    would carry the connector bearer token to another host.
+    """
+
+    connector_id = "microsoft.calendar"
+    ACTIONS = ("list_events", "create_event", "move_event")
+    ENDPOINT = "https://graph.microsoft.com/v1.0/me/calendarView/delta"
+    # The delta endpoint refuses $top and needs a date window, so the probe is
+    # the cheap default-calendar read the same Calendars scope already allows.
+    HEALTH_URL = "https://graph.microsoft.com/v1.0/me/calendar"
+    CREATE_URL = "https://graph.microsoft.com/v1.0/me/events"
+    MOVE_URL = "https://graph.microsoft.com/v1.0/me/events/{}"
+    DELTA_KEY = "calendar_delta"
+    PAGE_KEY = "calendar_page"
+    MAX_PAGE_SIZE = 25
+
+    def manifest(self) -> Dict[str, Any]:
+        from . import connectors as host
+
+        # A copy, not the registry object: a mutated declaration in an adapter
+        # can never change what the host publishes.
+        return copy.deepcopy(host.manifest(self.connector_id))
+
+    def action_names(self) -> List[str]:
+        return list(self.ACTIONS)
+
+    def sync(self, ctx: ConnectorContext, cursor: Dict[str, Any]) -> SyncResult:
+        state = dict(cursor or {})
+        try:
+            return self._walk(ctx, state)
+        except ProviderError as exc:
+            # Graph answers an expired delta link or page with 410 Gone, and the
+            # legacy pass dropped both stored links and walked the initial URL
+            # again. One retry only: a provider that keeps answering 410 must
+            # surface.
+            if (
+                state.get(self.DELTA_KEY) or state.get(self.PAGE_KEY)
+            ) and getattr(exc, "provider_status", None) == 410:
+                state.pop(self.DELTA_KEY, None)
+                state.pop(self.PAGE_KEY, None)
+                return self._walk(ctx, state)
+            raise
+
+    def _walk(self, ctx: ConnectorContext, state: Dict[str, Any]) -> SyncResult:
+        from . import connectors as host
+
+        limit = int(ctx.max_items)
+        if limit < 1:
+            raise ValidationError(
+                "connector.max_items must be positive for calendar sync"
+            )
+        # The injected clock's value, not ctx.now(): the initial window is the
+        # caller's moment, offset included.
+        now = ctx.clock()
+        base = state.get(self.DELTA_KEY) or "{}?startDateTime={}&endDateTime={}".format(
+            self.ENDPOINT,
+            host._quote_param((now - timedelta(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+            host._quote_param((now + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")),
+        )
+        headers = {
+            "Prefer": 'outlook.timezone="UTC", odata.maxpagesize={}'.format(
+                min(self.MAX_PAGE_SIZE, limit)
+            )
+        }
+        url = state.get(self.PAGE_KEY) or base
+        changes: List[Dict[str, Any]] = []
+        pages = 0
+        for _ in range(host.MAX_PAGES):
+            # The bearer token travels with this URL, so only the calendarView
+            # delta endpoint is ever dereferenced.
+            if not isinstance(url, str) or not url.startswith(self.ENDPOINT + "?"):
+                raise ProviderError("Unexpected calendar continuation URL")
+            data = _json_object(
+                ctx.http(url, extra_headers=headers),
+                "microsoft.calendar delta page",
+            )
+            pages += 1
+            events = data.get("value")
+            if not isinstance(events, list):
+                raise ProviderError("Malformed calendar page")
+            # Never advance past a partial page: a lowered limit can be smaller
+            # than a page a previously saved continuation asked for.
+            if len(events) > limit:
+                raise ValidationError(
+                    "Calendar page exceeds connector.max_items. Raise the limit to {}.".format(
+                        len(events)
+                    )
+                )
+            if len(changes) + len(events) > limit:
+                break
+            changes.extend(self._change(event) for event in events)
+            following = _continuation(data, "@odata.nextLink", self.connector_id)
+            if following is None:
+                watermark = data.get("@odata.deltaLink")
+                if watermark:
+                    if not isinstance(watermark, str) or not watermark.startswith(
+                        self.ENDPOINT + "?"
+                    ):
+                        raise ProviderError("Unexpected calendar delta URL")
+                    state[self.DELTA_KEY] = watermark
+                state.pop(self.PAGE_KEY, None)
+                return SyncResult(
+                    changes, complete=True, capped=False, pages=pages, cursor=state
+                )
+            url = following
+            if not url.startswith(self.ENDPOINT + "?"):
+                raise ProviderError("Unexpected calendar continuation URL")
+            if len(changes) >= limit:
+                break
+        state[self.PAGE_KEY] = url
+        return SyncResult(
+            changes,
+            complete=False,
+            capped=True,
+            pages=pages,
+            cap_reason="page",
+            cap_limit=limit,
+            cursor=state,
+            next_cursor=url,
+        )
+
+    def _change(self, event: Any) -> Dict[str, Any]:
+        """One incremental change: a stored event or a removal marker."""
+        record = _json_object(event, "microsoft.calendar event")
+        event_id = record.get("id")
+        if not isinstance(event_id, str) or not event_id.strip():
+            raise ProviderError("Calendar change has no event id")
+        if "@removed" in record and not isinstance(record["@removed"], dict):
+            raise ProviderError("Malformed calendar removal marker")
+        if "@removed" in record or record.get("isCancelled") is True:
+            return {"external_id": event_id, "removed": True}
+        start = record.get("start") or {}
+        end = record.get("end") or {}
+        if not isinstance(start, dict) or not isinstance(end, dict):
+            raise ProviderError("Malformed calendar event time")
+        when = start.get("dateTime") or start.get("date")
+        if not isinstance(when, str) or not when.strip():
+            raise ProviderError("Calendar event has no start time")
+        return {
+            "kind": "calendar",
+            "external_id": event_id,
+            "payload": {
+                "title": record.get("subject") or "(untitled)",
+                "start": when,
+                "end": end.get("dateTime") or end.get("date"),
+            },
+        }
+
+    def action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        if name not in self.ACTIONS:
+            raise ValidationError(
+                "unknown action {} for {} (available: {})".format(
+                    name, self.connector_id, ", ".join(self.ACTIONS)
+                )
+            )
+        if not isinstance(args, dict):
+            raise ValidationError("arguments must be an object")
+        if name == "list_events":
+            if ctx.conn is None:
+                raise ValidationError(
+                    "connector {} list_events requires a database connection".format(
+                        self.connector_id
+                    )
+                )
+            items = host.list_items(ctx.conn, self.connector_id, kind="calendar")
+            return {"items": items, "count": len(items)}
+        # The Graph bodies are the shapes the pre-adapter handlers posted, so a
+        # create or a move carries byte-identical bytes.
+        if name == "create_event":
+            title = str(args.get("title", "")).strip()
+            start = str(args.get("start", "")).strip()
+            if not title or not start:
+                raise ValidationError("title and start are required")
+            return ctx.http(
+                self.CREATE_URL,
+                method="POST",
+                body={
+                    "subject": title,
+                    "start": {"dateTime": start, "timeZone": "UTC"},
+                    "end": {"dateTime": str(args.get("end", start)), "timeZone": "UTC"},
+                },
+            )
+        event_id = str(args.get("event_id", "")).strip()
+        start = str(args.get("start", "")).strip()
+        if not event_id or not start:
+            raise ValidationError("event_id and start are required")
+        return ctx.http(
+            self.MOVE_URL.format(host._quote_param(event_id, safe="")),
+            method="PATCH",
+            body={
+                "start": {"dateTime": start, "timeZone": "UTC"},
+                "end": {"dateTime": str(args.get("end", start)), "timeZone": "UTC"},
+            },
+        )
+
+    def verify_webhook(
+        self, ctx: ConnectorContext, headers: Any, body: bytes
+    ) -> Dict[str, Any]:
+        return _verify_signed_delivery(self.connector_id, ctx, headers, body)
+
+    def health(self, ctx: ConnectorContext) -> Dict[str, Any]:
+        return _probe_health(self.connector_id, ctx, self.HEALTH_URL)
+
+
 _ADAPTERS: Dict[str, ConnectorAdapter] = {}
 
 
@@ -1255,3 +1474,4 @@ register_adapter(MockGcalAdapter())
 register_adapter(MockGmailAdapter())
 register_adapter(GoogleGmailAdapter())
 register_adapter(MicrosoftMailAdapter())
+register_adapter(MicrosoftCalendarAdapter())

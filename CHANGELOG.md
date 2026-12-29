@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Connector adapters (#83, slice D): `microsoft.calendar` runs through the
+  adapter protocol on the post-#835 delta contract - the same requests, change
+  mapping, `calendar_delta` / `calendar_page` keys and caller clock as the legacy
+  pass, committed through `_apply_calendar_delta` so a move updates and a
+  cancellation removes with the matching watermark. Its `list_events` action now
+  has a host handler, `ConnectorContext` carries the `connector.max_items`
+  window, an expired delta link resyncs once, and a link off the calendarView
+  delta endpoint is a mapped `provider_error` before any request. T2.
+
 - Connector adapters (#83, slice D): a Microsoft Graph `@odata.nextLink`,
   `@odata.deltaLink` or stored delta link is followed only when it is an
   `https://graph.microsoft.com/…` URL — `ctx.http` attaches the connector bearer

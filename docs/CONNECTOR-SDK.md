@@ -237,13 +237,17 @@ The host injects `ConnectorContext`:
   tests and in the harness;
 - `conn`, `home`, `webhook_secret` — optional host storage (in-memory in the
   harness), home path and webhook secret for the entry points that need them.
+- `max_items` — the host's `connector.max_items` window for this pass (default
+  `100`). A calendar adapter bounds its own pages with it, because the host
+  commits a calendar delta through `_apply_calendar_delta` instead of slicing
+  the listing.
 
 Adapters are trusted in-process code for this slice: `ctx.http` attaches the
 connector's Bearer token to the URL the adapter supplies, and `ctx.conn`/`home`
-expose host storage. Eleven first-party adapters are registered today:
-`github.notifications`, `google.gmail`, `microsoft.mail`, the two deterministic
-mocks `mock.gcal` and `mock.gmail`, and the six local adapters `local.ics`,
-`local.maildir`,
+expose host storage. Twelve first-party adapters are registered today:
+`github.notifications`, `google.gmail`, `microsoft.mail`, `microsoft.calendar`,
+the two deterministic mocks `mock.gcal` and `mock.gmail`, and the six local
+adapters `local.ics`, `local.maildir`,
 `local.files`, `local.rss`, `local.weather` and `local.git`. The GitHub adapter
 calls hardcoded `api.github.com` URLs plus the
 `_github_next_url` host check; the local adapters read only the absolute path
@@ -281,8 +285,14 @@ persists nor returns it, so a page-capped pass restarts at page one like
 stored `mail_delta` link and the caller's clock are the ones the connector
 shipped, an expired delta link (410 Gone) resyncs from the initial URL once, and
 its result declares the page cap instead of reporting a truncated mailbox as
-complete. The remaining 6 of 17 built-ins keep their current
-dispatch until later slices. Adapter lookup happens
+complete. `microsoft.calendar` (`list_events`, `create_event`, `move_event`)
+follows the same dispatch on the Graph calendarView delta walk: the `Prefer` UTC
+header with `odata.maxpagesize`, the initial date window, the change mapping and
+the stored `calendar_delta` / `calendar_page` keys are the ones the connector
+shipped, an expired delta link (410 Gone) resyncs from the initial URL once, and
+the host commits the pass through `_apply_calendar_delta` so a move updates and
+a cancellation removes with the matching watermark. The remaining 5 of 17
+built-ins keep their current dispatch until later slices. Adapter lookup happens
 at dispatch time and an adapter that cannot be loaded is refused before any
 provider request.
 
