@@ -1,3 +1,3 @@
 """Daythread: local-first, auditable personal agent baseline."""
 
-__version__ = "0.26.0"
+__version__ = "0.26.1"
