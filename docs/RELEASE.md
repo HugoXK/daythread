@@ -300,11 +300,12 @@ missing` for them unless the waiver is passed.
 ## Weekly release schedule timing decision (2026-12-29)
 
 **Decision:** keep the weekly-release schedule fallback as it is. LaunchPad's
-Actions Schedule Guard has been dispatching the workflow on time since before
-this record, so the workflow itself needs no change. Do not build the optional
-`guard` job, and do not touch `.github/workflows/weekly-release.yml` or
+Actions Schedule Guard is already enabled for this repository and is the
+on-time fallback, so the workflow itself needs no change. Do not build the
+optional `guard` job, and do not touch `.github/workflows/weekly-release.yml` or
 `deploy/weekly-release.cron.example` for this decision. This section records the
-evidence and the decision; no workflow change is being shipped.
+evidence and the decision; no workflow change is being shipped. The first live
+verification remains on 2026-01-02.
 
 **Measured evidence.** GitHub started every scheduled run of the four Fridays
 ending 2026-12-25 hours after its slot. Against the later of the two Friday
