@@ -26,12 +26,11 @@ from daythread import (
     cli,
     connector_adapter,
     connector_conformance,
-    connector_governor,
     connector_schema,
     connectors,
 )
-from daythread.db import canonical, connect, init_db, set_setting
-from daythread.errors import EgressDenied, ProviderError, ValidationError
+from daythread.db import canonical, connect, init_db
+from daythread.errors import ProviderError, ValidationError
 
 NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
 TOKEN = {"access_token": "test-token"}
@@ -504,4 +503,3 @@ class GoogleCalendarAdapterTest(unittest.TestCase):
             TOKEN["access_token"], json.dumps(caught.exception.problem())
         )
         self.assertEqual(len(opener.requests), connectors.HTTP_RETRIES)
-
