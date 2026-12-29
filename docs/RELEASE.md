@@ -296,3 +296,60 @@ here would leave the tag unpublished — the condition this workflow exists to
 prevent. Such artifacts carry no cryptographic provenance and
 `verify_release.py` reports `FAIL manifest: unsigned` plus `FAIL attestation:
 missing` for them unless the waiver is passed.
+
+## Weekly release schedule timing decision (2026-12-29)
+
+**Decision:** keep the weekly-release schedule fallback as it is. LaunchPad's
+Actions Schedule Guard has been dispatching the workflow on time since before
+this record, so the workflow itself needs no change. Do not build the optional
+`guard` job, and do not touch `.github/workflows/weekly-release.yml` or
+`deploy/weekly-release.cron.example` for this decision. This section records the
+evidence and the decision; no workflow change is being shipped.
+
+**Measured evidence.** GitHub started every scheduled run of the four Fridays
+ending 2026-12-25 hours after its slot. Against the later of the two Friday
+slots (13:00 UTC), all eight runs were late by 4 h 34 m to 17 h 18 m. Both runs
+of a Friday arrive within about 45 minutes of each other, so the run itself does
+not identify which cron slot fired it.
+
+| Friday | run | started (UTC) | late vs. 13:00 UTC | result |
+| --- | --- | --- | --- | --- |
+| 2026-12-25 | [#84](https://github.com/HugoXK/daythread/actions/runs/51829940729) | 18:33:47 | 5 h 34 m | success |
+| 2026-12-25 | [#85](https://github.com/HugoXK/daythread/actions/runs/51834232220) | 19:09:30 | 6 h 10 m | success |
+| 2026-12-18 | [#81](https://github.com/HugoXK/daythread/actions/runs/50350801372) | 17:34:13 | 4 h 34 m | failure |
+| 2026-12-18 | [#82](https://github.com/HugoXK/daythread/actions/runs/50355010577) | 17:57:10 | 4 h 57 m | failure |
+| 2026-12-11 | [#65](https://github.com/HugoXK/daythread/actions/runs/48937109499) | 2026-12-12 05:36:29 | 16 h 36 m | success |
+| 2026-12-11 | [#66](https://github.com/HugoXK/daythread/actions/runs/48940819967) | 2026-12-12 06:18:19 | 17 h 18 m | success |
+| 2026-12-04 | [#9](https://github.com/HugoXK/daythread/actions/runs/47419973053) | 20:34:33 | 7 h 35 m | success |
+| 2026-12-04 | [#11](https://github.com/HugoXK/daythread/actions/runs/47427395819) | 21:19:02 | 8 h 19 m | success |
+
+The two failures on 2026-12-18 are not diagnosed here; this record is about
+start time. `#831` opened at 18:48 UTC on 2026-12-25 rather than about 12:15 UTC.
+
+**Recommendation.**
+
+1. Keep LaunchPad's built-in delayed-Actions fallback (Actions Schedule Guard)
+   enabled with its 15-minute grace window and late-duplicate cancellation. It
+   discovers trusted default-branch `on.schedule` workflows and, when a cron
+   cycle has not started inside the grace window, dispatches an empty-input
+   `workflow_dispatch` run. This repository's configuration already has the
+   required `actions: write` grant and project capability ceiling.
+2. Keep `schedule` as the fallback and keep `weekly-release` compatible with
+   both triggers: `workflow_dispatch` takes no inputs, jobs are not gated on
+   `github.event_name == 'schedule'`, and the existing concurrency group with
+   `cancel-in-progress: false` remains appropriate. The optional `guard` job
+   described in `#842` is explicitly not built.
+
+No separate external scheduled task is needed for this: the built-in guard
+already covers standard `on.schedule` workflows. `deploy/weekly-release.cron.example`
+(the external Friday dispatch added for this case) is redundant while the guard
+stays on, but remains untouched by this decision.
+
+**Owner-level items, outside this slice.** The fallback's scope and the first
+live weekly-release verification on 2026-01-02 stay with the Owner. This record
+does not decide either one.
+
+**Risk and undo.** The recommendation changes nothing in the repository. The
+optional guard would have touched `.github/workflows/weekly-release.yml`; that
+change is not made. Reverting this documentation commit removes only this
+record.
