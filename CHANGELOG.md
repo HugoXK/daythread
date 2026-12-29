@@ -9,8 +9,10 @@
   removes with the matching watermark. Its `list_events` action now has a host
   handler, an expired sync or page token resyncs once, and a stored page, a
   stored sync token or a provider continuation that is not usable text on the
-  primary-events endpoint is a mapped `provider_error` before any request, so
-  the connector bearer token never travels to another host. T2.
+  primary-events endpoint is a mapped `provider_error` before the request that
+  would have used it (a stored page or stored sync token is refused before the
+  first request), so the connector bearer token never travels to another host.
+  T2.
 
 - Connector adapters (#83, slice D): `microsoft.calendar` runs through the
   adapter protocol on the post-#835 delta contract - the same requests, change

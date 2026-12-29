@@ -252,9 +252,12 @@ adapters `local.ics`, `local.maildir`,
 `local.files`, `local.rss`, `local.weather` and `local.git`. The GitHub adapter
 calls hardcoded `api.github.com` URLs plus the
 `_github_next_url` host check; the local adapters read only the absolute path
-configured in `connector.<id>.path` and never call `ctx.http`. The two calendar
-adapters dereference only their own hardcoded events endpoint, so a stored page
-or a provider continuation off it is refused before the connector bearer token
+configured in `connector.<id>.path` and never call `ctx.http`. The calendar
+adapters dereference only their own hardcoded endpoints: `google.calendar` the
+single Calendar primary-events endpoint and its per-event path,
+`microsoft.calendar` its four Graph endpoints (the calendarView delta,
+`/me/calendar`, `/me/events` and `/me/events/{id}`), so a stored page or a
+provider continuation off them is refused before the connector bearer token
 travels anywhere. The mocks are a
 pure function of the injected clock with a mirror-backed read action. Before
 slice C loads third-party adapter code the seam needs a per-connector host
@@ -306,7 +309,9 @@ with the matching watermark. A page token is rebuilt on the URL that produced
 it, so the initial parameters stay on every page. Only the primary-events
 endpoint is ever dereferenced: a stored page, a stored sync token or a provider
 continuation that is not usable text on that endpoint is a mapped
-`provider_error` before any request, never a silently truncated calendar.
+`provider_error` before the request that would have used it (a stored page or a
+stored sync token is refused before the first request), never a silently
+truncated calendar.
 `list_events` answers from the stored mirror on the adapter and on the retained
 legacy seam, so the manifest's read action has a handler on both. The remaining
 4 of 17 built-ins (`feishu.calendar`, `feishu.tasks`, `lark.calendar`,
