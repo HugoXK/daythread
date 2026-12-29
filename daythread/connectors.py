@@ -1439,6 +1439,12 @@ def _action_google_calendar_delete(conn, home, token, args, opener=None):
     )
 
 
+def _action_google_calendar_list_events(conn, home, token, args, opener=None):
+    """Return the events the last sync stored; this action is local."""
+    items = list_items(conn, "google.calendar", kind="calendar")
+    return {"items": items, "count": len(items)}
+
+
 def _action_google_gmail_draft(conn, home, token, args, opener=None):
     raw = _raw_email(args)
     return _http_json(
@@ -3257,6 +3263,7 @@ REGISTRY: Dict[str, ConnectorSpec] = {
         description="Read and write primary Google Calendar events.",
         oauth_provider="google",
         action_handlers={
+            "list_events": _action_google_calendar_list_events,
             "create_event": _action_google_calendar_create,
             "move_event": _action_google_calendar_move,
             "delete_event": _action_google_calendar_delete,

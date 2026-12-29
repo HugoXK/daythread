@@ -244,14 +244,21 @@ The host injects `ConnectorContext`:
 
 Adapters are trusted in-process code for this slice: `ctx.http` attaches the
 connector's Bearer token to the URL the adapter supplies, and `ctx.conn`/`home`
-expose host storage. Twelve first-party adapters are registered today:
-`github.notifications`, `google.gmail`, `microsoft.mail`, `microsoft.calendar`,
+expose host storage. Thirteen first-party adapters are registered today:
+`github.notifications`, `google.gmail`, `google.calendar`, `microsoft.mail`,
+`microsoft.calendar`,
 the two deterministic mocks `mock.gcal` and `mock.gmail`, and the six local
 adapters `local.ics`, `local.maildir`,
 `local.files`, `local.rss`, `local.weather` and `local.git`. The GitHub adapter
 calls hardcoded `api.github.com` URLs plus the
 `_github_next_url` host check; the local adapters read only the absolute path
-configured in `connector.<id>.path` and never call `ctx.http`. The mocks are a
+configured in `connector.<id>.path` and never call `ctx.http`. The calendar
+adapters dereference only their own hardcoded endpoints: `google.calendar` the
+single Calendar primary-events endpoint and its per-event path,
+`microsoft.calendar` its four Graph endpoints (the calendarView delta,
+`/me/calendar`, `/me/events` and `/me/events/{id}`), so a stored page or a
+provider continuation off them is refused before the connector bearer token
+travels anywhere. The mocks are a
 pure function of the injected clock with a mirror-backed read action. Before
 slice C loads third-party adapter code the seam needs a per-connector host
 allowlist (or credentials stripped on foreign hosts); that is recorded as a
@@ -291,10 +298,26 @@ header with `odata.maxpagesize`, the initial date window, the change mapping and
 the stored `calendar_delta` / `calendar_page` keys are the ones the connector
 shipped, an expired delta link (410 Gone) resyncs from the initial URL once, and
 the host commits the pass through `_apply_calendar_delta` so a move updates and
-a cancellation removes with the matching watermark. The remaining 5 of 17
-built-ins keep their current dispatch until later slices. Adapter lookup happens
-at dispatch time and an adapter that cannot be loaded is refused before any
-provider request.
+a cancellation removes with the matching watermark. `google.calendar`
+(`list_events`, `create_event`, `move_event`, `delete_event`) follows the same
+dispatch on the Calendar events walk: the `singleEvents` / `showDeleted` window,
+the caller's clock for the initial `timeMin`, the `sync_token` / `calendar_page`
+keys and the change mapping (a `cancelled` event is a removal) are the ones the
+connector shipped, an expired sync or page token (410 Gone) resyncs from the
+initial URL once, and the host commits the pass through `_apply_calendar_delta`
+with the matching watermark. A page token is rebuilt on the URL that produced
+it, so the initial parameters stay on every page. Only the primary-events
+endpoint is ever dereferenced: a stored page, a stored sync token or a provider
+continuation that is not usable text on that endpoint is a mapped
+`provider_error` before the request that would have used it (a stored page or a
+stored sync token is refused before the first request), never a silently
+truncated calendar.
+`list_events` answers from the stored mirror on the adapter and on the retained
+legacy seam, so the manifest's read action has a handler on both. The remaining
+4 of 17 built-ins (`feishu.calendar`, `feishu.tasks`, `lark.calendar`,
+`lark.tasks`) keep their current dispatch until later slices. Adapter lookup
+happens at dispatch time and an adapter that cannot be loaded is refused before
+any provider request.
 
 ### Shared seam helpers
 
@@ -549,11 +572,21 @@ without a socket or a home write.
 `tests/test_mock_connector_adapters.py` covers the two mock adapters: parity,
 offline conformance, host dispatch, mirror actions, `write_note`, fail-closed
 fixture loading and the multi-request quota fixture.
+`tests/test_google_calendar_adapter.py` covers `google.calendar`: registration,
+manifest/digest and declared-action parity, the missing `list_events` host
+handler, request/item/state parity with the legacy pass (including a non-UTC
+caller clock and a rebuilt page token), the `connector.max_items` window and the
+page constant, the endpoint guard on a stored page, malformed provider answers
+and the one-shot 410 resync, per-request quota, host dispatch through a swapped
+stub adapter, the retained legacy fallback and `dt connector test
+google.calendar` without a socket or a home write.
 
 Out of scope for slice B: the cassette recording/replay harness, the example
 third-party connector's code, install-from-path and `connector_versions`, and
 the migration of the remaining built-ins. The six local built-ins
 (`local.ics`, `local.maildir`, `local.files`, `local.rss`, `local.weather`,
-`local.git`) moved in `#87` slices 1 and 2 and the two mocks in `#83` slice D;
-the remaining 8 of 17 registry built-ins — the OAuth providers — stay in `#83`
-slices C and D.
+`local.git`) moved in `#87` slices 1 and 2 and the two mocks in `#83` slice D,
+and `google.gmail`, `microsoft.mail`, `microsoft.calendar` and
+`google.calendar` moved in `#83` slice D; the remaining 4 of 17 registry
+built-ins — `feishu.calendar`, `feishu.tasks`, `lark.calendar` and
+`lark.tasks` — keep their current dispatch in `#83`.
