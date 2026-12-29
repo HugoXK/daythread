@@ -1442,6 +1442,231 @@ class MicrosoftCalendarAdapter(ConnectorAdapter):
         return _probe_health(self.connector_id, ctx, self.HEALTH_URL)
 
 
+class GoogleCalendarAdapter(ConnectorAdapter):
+    """The ``google.calendar`` built-in routed through the protocol.
+
+    The incremental walk, the ``singleEvents``/``showDeleted`` window, the
+    ``sync_token`` / ``calendar_page`` keys and the change mapping are the ones
+    the connector shipped (#835); only the transport is now the injected
+    ``ctx.http`` seam.  ``ctx.http`` attaches the connector bearer token to
+    whatever URL it is given, so only the primary-events endpoint is ever
+    dereferenced - a stored page included - and a stored page, a stored sync
+    token or a provider continuation that is not usable text is a mapped
+    provider error rather than a request to another host or a silently
+    truncated calendar.
+    """
+
+    connector_id = "google.calendar"
+    ACTIONS = ("list_events", "create_event", "move_event", "delete_event")
+    ENDPOINT = "https://www.googleapis.com/calendar/v3/calendars/primary/events"
+    # A probe only: the same Calendars scope already allows the events read.
+    HEALTH_URL = ENDPOINT + "?singleEvents=true&showDeleted=true&maxResults=1"
+    DELTA_KEY = "sync_token"
+    PAGE_KEY = "calendar_page"
+    MAX_PAGE_SIZE = 25
+
+    def manifest(self) -> Dict[str, Any]:
+        from . import connectors as host
+
+        # A copy, not the registry object: a mutated declaration in an adapter
+        # can never change what the host publishes.
+        return copy.deepcopy(host.manifest(self.connector_id))
+
+    def action_names(self) -> List[str]:
+        return list(self.ACTIONS)
+
+    def sync(self, ctx: ConnectorContext, cursor: Dict[str, Any]) -> SyncResult:
+        state = dict(cursor or {})
+        try:
+            return self._walk(ctx, state)
+        except ProviderError as exc:
+            # Google answers an expired sync token or page token with 410 Gone,
+            # and the legacy pass dropped both stored values and walked the
+            # initial URL again. One retry only: a provider that keeps
+            # answering 410 must surface.
+            if (
+                state.get(self.DELTA_KEY) or state.get(self.PAGE_KEY)
+            ) and getattr(exc, "provider_status", None) == 410:
+                state.pop(self.DELTA_KEY, None)
+                state.pop(self.PAGE_KEY, None)
+                return self._walk(ctx, state)
+            raise
+
+    def _walk(self, ctx: ConnectorContext, state: Dict[str, Any]) -> SyncResult:
+        from . import connectors as host
+
+        limit = int(ctx.max_items)
+        if limit < 1:
+            raise ValidationError(
+                "connector.max_items must be positive for calendar sync"
+            )
+        # The injected clock's value, not ctx.now(): the initial window is the
+        # caller's moment, offset included.
+        now = ctx.clock()
+        cursor = state.get(self.DELTA_KEY)
+        base = "{}?singleEvents=true&showDeleted=true&maxResults={}".format(
+            self.ENDPOINT, min(self.MAX_PAGE_SIZE, limit)
+        )
+        if cursor:
+            if not isinstance(cursor, str):
+                raise ProviderError("Unexpected calendar sync token")
+            base += "&syncToken=" + host._quote_param(cursor, safe="")
+        else:
+            base += "&timeMin=" + host._quote_param(
+                (now - timedelta(days=1)).isoformat(), safe=""
+            )
+        url = state.get(self.PAGE_KEY) or base
+        changes: List[Dict[str, Any]] = []
+        pages = 0
+        for _ in range(host.MAX_PAGES):
+            # The bearer token travels with this URL, so only the primary-events
+            # endpoint is ever dereferenced - a stored page included.
+            if not isinstance(url, str) or not url.startswith(self.ENDPOINT + "?"):
+                raise ProviderError("Unexpected calendar continuation URL")
+            data = _json_object(ctx.http(url), "google.calendar events page")
+            pages += 1
+            # A missing key is an empty calendar; a key the provider sent that
+            # is not a list (including an explicit null) is a malformed answer,
+            # never an empty page that looks like the end of the feed.
+            events = data.get("items", [])
+            if not isinstance(events, list):
+                raise ProviderError("Malformed calendar page")
+            # Never advance past a partial page: a lowered limit can be smaller
+            # than a page a previously saved continuation asked for.
+            if len(events) > limit:
+                raise ValidationError(
+                    "Calendar page exceeds connector.max_items. Raise the limit to {}.".format(
+                        len(events)
+                    )
+                )
+            if len(changes) + len(events) > limit:
+                break
+            changes.extend(self._change(event) for event in events)
+            following = _continuation(data, "nextPageToken", self.connector_id)
+            if following is None:
+                watermark = data.get("nextSyncToken")
+                if watermark:
+                    if not isinstance(watermark, str) or not watermark.strip():
+                        raise ProviderError("Unexpected calendar sync token")
+                    state[self.DELTA_KEY] = watermark
+                state.pop(self.PAGE_KEY, None)
+                return SyncResult(
+                    changes, complete=True, capped=False, pages=pages, cursor=state
+                )
+            # Keep the exact initial parameters on every page, even across
+            # midnight: the page token is rebuilt on the URL that produced it.
+            url = (
+                url.split("&pageToken=", 1)[0]
+                + "&pageToken="
+                + host._quote_param(following, safe="")
+            )
+            if len(changes) >= limit:
+                break
+        state[self.PAGE_KEY] = url
+        return SyncResult(
+            changes,
+            complete=False,
+            capped=True,
+            pages=pages,
+            cap_reason="page",
+            cap_limit=limit,
+            cursor=state,
+            next_cursor=url,
+        )
+
+    def _change(self, event: Any) -> Dict[str, Any]:
+        """One incremental change: a stored event or a cancellation marker."""
+        record = _json_object(event, "google.calendar event")
+        event_id = record.get("id")
+        if not isinstance(event_id, str) or not event_id.strip():
+            raise ProviderError("Calendar change has no event id")
+        if record.get("status") == "cancelled":
+            return {"external_id": event_id, "removed": True}
+        start = record.get("start") or {}
+        end = record.get("end") or {}
+        if not isinstance(start, dict) or not isinstance(end, dict):
+            raise ProviderError("Malformed calendar event time")
+        when = start.get("dateTime") or start.get("date")
+        if not isinstance(when, str) or not when.strip():
+            raise ProviderError("Calendar event has no start time")
+        return {
+            "kind": "calendar",
+            "external_id": event_id,
+            "payload": {
+                "title": record.get("summary") or "(untitled)",
+                "start": when,
+                "end": end.get("dateTime") or end.get("date"),
+            },
+        }
+
+    def action(
+        self, ctx: ConnectorContext, name: str, args: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        from . import connectors as host
+
+        if name not in self.ACTIONS:
+            raise ValidationError(
+                "unknown action {} for {} (available: {})".format(
+                    name, self.connector_id, ", ".join(self.ACTIONS)
+                )
+            )
+        if not isinstance(args, dict):
+            raise ValidationError("arguments must be an object")
+        if name == "list_events":
+            if ctx.conn is None:
+                raise ValidationError(
+                    "connector {} list_events requires a database connection".format(
+                        self.connector_id
+                    )
+                )
+            items = host.list_items(ctx.conn, self.connector_id, kind="calendar")
+            return {"items": items, "count": len(items)}
+        # The Calendar bodies are the shapes the pre-adapter handlers posted, so
+        # a create, a move or a delete carries byte-identical bytes.
+        if name == "create_event":
+            title = str(args.get("title", "")).strip()
+            start = str(args.get("start", "")).strip()
+            if not title or not start:
+                raise ValidationError("title and start are required")
+            return ctx.http(
+                self.ENDPOINT,
+                method="POST",
+                body={
+                    "summary": title,
+                    "start": {"dateTime": start},
+                    "end": {"dateTime": str(args.get("end", start))},
+                },
+            )
+        if name == "move_event":
+            event_id = str(args.get("event_id", "")).strip()
+            start = str(args.get("start", "")).strip()
+            if not event_id or not start:
+                raise ValidationError("event_id and start are required")
+            return ctx.http(
+                "{}/{}".format(self.ENDPOINT, host._quote_param(event_id, safe="")),
+                method="PATCH",
+                body={
+                    "start": {"dateTime": start},
+                    "end": {"dateTime": str(args.get("end", start))},
+                },
+            )
+        event_id = str(args.get("event_id", "")).strip()
+        if not event_id:
+            raise ValidationError("event_id is required")
+        return ctx.http(
+            "{}/{}".format(self.ENDPOINT, host._quote_param(event_id, safe="")),
+            method="DELETE",
+        )
+
+    def verify_webhook(
+        self, ctx: ConnectorContext, headers: Any, body: bytes
+    ) -> Dict[str, Any]:
+        return _verify_signed_delivery(self.connector_id, ctx, headers, body)
+
+    def health(self, ctx: ConnectorContext) -> Dict[str, Any]:
+        return _probe_health(self.connector_id, ctx, self.HEALTH_URL)
+
+
 _ADAPTERS: Dict[str, ConnectorAdapter] = {}
 
 
@@ -1475,3 +1700,4 @@ register_adapter(MockGmailAdapter())
 register_adapter(GoogleGmailAdapter())
 register_adapter(MicrosoftMailAdapter())
 register_adapter(MicrosoftCalendarAdapter())
+register_adapter(GoogleCalendarAdapter())

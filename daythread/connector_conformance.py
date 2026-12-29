@@ -371,6 +371,69 @@ def _graph_calendar_fixture() -> NetworkFixture:
 register_fixture("microsoft.calendar", _graph_calendar_fixture)
 
 
+def _google_calendar_event(event_id: str) -> Dict[str, Any]:
+    return {
+        "id": event_id,
+        "summary": "Conformance {}".format(event_id),
+        "start": {"dateTime": "2026-12-08T09:00:00Z"},
+        "end": {"dateTime": "2026-12-08T10:00:00Z"},
+    }
+
+
+def _google_calendar_pages_transport() -> _StubTransport:
+    """Two event pages, the second reached through a rebuilt ``pageToken``."""
+
+    def handler(url, _call):
+        if "pageToken={}".format(PAGE_CURSOR) in url:
+            return _response(
+                {
+                    "items": [_google_calendar_event("evt-3")],
+                    "nextSyncToken": "sync-1",
+                }
+            )
+        return _response(
+            {
+                "items": [
+                    _google_calendar_event("evt-1"),
+                    _google_calendar_event("evt-2"),
+                ],
+                "nextPageToken": PAGE_CURSOR,
+            }
+        )
+
+    return _StubTransport(handler)
+
+
+def _google_calendar_short_transport() -> _StubTransport:
+    """One complete pass in two requests: the page and the sync-token page.
+
+    The quota case charges per request, so a pass that pages once must spend
+    two slots inside one governed sync instead of being refused halfway.
+    """
+    return _google_calendar_pages_transport()
+
+
+def _google_calendar_malformed_transport() -> _StubTransport:
+    return _StubTransport(
+        lambda url, _call: _response(
+            {"items": [_google_calendar_event("evt-1")], "nextPageToken": 12345}
+        )
+    )
+
+
+def _google_calendar_fixture() -> NetworkFixture:
+    return NetworkFixture(
+        pages=_google_calendar_pages_transport,
+        short=_google_calendar_short_transport,
+        failing=_failing_transport,
+        malformed=_google_calendar_malformed_transport,
+        short_calls=2,
+    )
+
+
+register_fixture("google.calendar", _google_calendar_fixture)
+
+
 def _context(
     adapter: connector_adapter.ConnectorAdapter,
     transport: _StubTransport,
