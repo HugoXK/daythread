@@ -26,11 +26,12 @@ from daythread import (
     cli,
     connector_adapter,
     connector_conformance,
+    connector_governor,
     connector_schema,
     connectors,
 )
-from daythread.db import canonical, connect, init_db
-from daythread.errors import ProviderError, ValidationError
+from daythread.db import canonical, connect, init_db, set_setting
+from daythread.errors import EgressDenied, ProviderError, ValidationError
 
 NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
 TOKEN = {"access_token": "test-token"}
@@ -503,3 +504,380 @@ class GoogleCalendarAdapterTest(unittest.TestCase):
             TOKEN["access_token"], json.dumps(caught.exception.problem())
         )
         self.assertEqual(len(opener.requests), connectors.HTTP_RETRIES)
+
+    # --- actions -----------------------------------------------------------
+
+    def test_actions_match_the_legacy_handlers(self):
+        cases = (
+            (
+                "create_event",
+                connectors._action_google_calendar_create,
+                {"title": "Board", "start": "2026-12-09T09:00:00Z"},
+                ENDPOINT,
+                "POST",
+            ),
+            (
+                "move_event",
+                connectors._action_google_calendar_move,
+                {"event_id": "evt 1", "start": "2026-12-09T09:00:00Z"},
+                ENDPOINT + "/evt%201",
+                "PATCH",
+            ),
+            (
+                "delete_event",
+                connectors._action_google_calendar_delete,
+                {"event_id": "evt 1"},
+                ENDPOINT + "/evt%201",
+                "DELETE",
+            ),
+        )
+        for name, handler, args, url, method in cases:
+            with self.subTest(action=name):
+                legacy_opener = RecordingOpener(
+                    lambda url, method, call: {"id": "evt-1"}
+                )
+                legacy = handler(None, None, dict(TOKEN), dict(args), legacy_opener)
+                adapter_opener = RecordingOpener(
+                    lambda url, method, call: {"id": "evt-1"}
+                )
+                result = self._adapter().action(_ctx(adapter_opener), name, dict(args))
+                self.assertEqual(result, legacy)
+                self.assertEqual(adapter_opener.requests, legacy_opener.requests)
+                self.assertEqual(adapter_opener.requests[0]["url"], url)
+                self.assertEqual(adapter_opener.requests[0]["method"], method)
+                # The refusal path is parity too: neither seam sends a request.
+                empty_legacy = RecordingOpener(lambda url, method, call: {})
+                with self.assertRaises(ValidationError) as legacy_error:
+                    handler(None, None, dict(TOKEN), {}, empty_legacy)
+                empty_adapter = RecordingOpener(lambda url, method, call: {})
+                with self.assertRaises(ValidationError) as adapter_error:
+                    self._adapter().action(_ctx(empty_adapter), name, {})
+                self.assertEqual(
+                    str(adapter_error.exception), str(legacy_error.exception)
+                )
+                self.assertEqual(empty_adapter.requests, [])
+                self.assertEqual(empty_legacy.requests, [])
+
+    def test_unknown_action_and_non_object_arguments_are_refused(self):
+        adapter = self._adapter()
+        opener = RecordingOpener(lambda url, method, call: {})
+        ctx = _ctx(opener)
+        with self.assertRaises(ValidationError) as unknown:
+            adapter.action(ctx, "conformance_unknown_action", {})
+        self.assertEqual(unknown.exception.code, "validation_error")
+        self.assertIn("unknown action", str(unknown.exception))
+        self.assertEqual(opener.requests, [])
+        with self.assertRaises(ValidationError):
+            adapter.action(ctx, "list_events", "not-an-object")
+        self.assertEqual(opener.requests, [])
+
+    def test_read_action_requires_storage_instead_of_dereferencing_none(self):
+        opener = RecordingOpener(lambda url, method, call: {})
+        with self.assertRaises(ValidationError) as caught:
+            self._adapter().action(_ctx(opener), "list_events", {})
+        self.assertEqual(caught.exception.code, "validation_error")
+        self.assertEqual(opener.requests, [])
+
+    # --- host dispatch ----------------------------------------------------
+
+    def test_read_action_answers_from_the_stored_mirror(self):
+        self._store_item("calendar", "evt-stored")
+        for adapter in (connector_adapter.get_adapter(CONNECTOR_ID), None):
+            with self.subTest(adapter=bool(adapter)):
+                opener = RecordingOpener(lambda url, method, call: {})
+                with mock.patch.dict(
+                    connector_adapter._ADAPTERS, {CONNECTOR_ID: adapter}
+                ), mock.patch.object(
+                    connectors, "_get_token", return_value=dict(TOKEN)
+                ):
+                    result = connectors.call_action(
+                        self.conn,
+                        self.home,
+                        CONNECTOR_ID,
+                        "list_events",
+                        {},
+                        opener=opener,
+                    )
+                self.assertEqual(result["result"]["count"], 1)
+                self.assertEqual(
+                    result["result"]["items"][0]["external_id"], "evt-stored"
+                )
+                self.assertEqual(opener.requests, [])
+
+    def test_host_create_action_dispatches_through_the_adapter_with_undo(self):
+        opener = RecordingOpener(lambda url, method, call: {"id": "evt-new"})
+        with mock.patch.object(connectors, "_get_token", return_value=dict(TOKEN)):
+            result = connectors.call_action(
+                self.conn,
+                self.home,
+                CONNECTOR_ID,
+                "create_event",
+                {"title": "Board", "start": "2026-12-09T09:00:00Z"},
+                opener=opener,
+            )
+        self.assertEqual(result["result"], {"id": "evt-new"})
+        self.assertEqual(result["undo"]["action"], "delete_event")
+        self.assertEqual(result["undo"]["target"], {"event_id": "evt-new"})
+        self.assertEqual(len(opener.requests), 1)
+        self.assertEqual(opener.requests[0]["url"], ENDPOINT)
+        self.assertEqual(opener.requests[0]["method"], "POST")
+        self.assertEqual(
+            json.loads(opener.requests[0]["body"]),
+            {
+                "summary": "Board",
+                "start": {"dateTime": "2026-12-09T09:00:00Z"},
+                "end": {"dateTime": "2026-12-09T09:00:00Z"},
+            },
+        )
+
+    def test_host_sync_commits_the_delta_with_both_views(self):
+        opener = RecordingOpener(_calendar_pages)
+        with mock.patch.object(connectors, "_get_token", return_value=dict(TOKEN)):
+            result = connectors.sync(
+                self.conn, CONNECTOR_ID, now=NOW, home=self.home, opener=opener
+            )
+        self.assertEqual(result["items"], 3)
+        self.assertEqual(result["inserted"], 3)
+        self.assertFalse(result["cap_hit"])
+        rows = self.conn.execute(
+            "SELECT external_id FROM calendar_events WHERE connector = ?"
+            " ORDER BY external_id",
+            (CONNECTOR_ID,),
+        ).fetchall()
+        self.assertEqual(
+            [row["external_id"] for row in rows], ["evt-1", "evt-2", "evt-3"]
+        )
+        self.assertEqual(
+            connectors.get_state(self.conn, CONNECTOR_ID), {"sync_token": "sync-1"}
+        )
+
+    def test_host_sync_removes_a_cancelled_event(self):
+        with mock.patch.object(connectors, "_get_token", return_value=dict(TOKEN)):
+            connectors.sync(
+                self.conn,
+                CONNECTOR_ID,
+                now=NOW,
+                home=self.home,
+                opener=RecordingOpener(_calendar_pages),
+            )
+
+            def cancelled(url, method, call):
+                return {"items": [{"id": "evt-2", "status": "cancelled"}]}
+
+            result = connectors.sync(
+                self.conn,
+                CONNECTOR_ID,
+                now=NOW,
+                home=self.home,
+                opener=RecordingOpener(cancelled),
+            )
+        self.assertEqual(result["removed"], 1)
+        rows = self.conn.execute(
+            "SELECT external_id FROM calendar_events WHERE connector = ?",
+            (CONNECTOR_ID,),
+        ).fetchall()
+        self.assertEqual(
+            sorted(row["external_id"] for row in rows), ["evt-1", "evt-3"]
+        )
+
+    def test_host_sync_resumes_a_capped_pass_from_the_stored_page(self):
+        set_setting(self.conn, "connector.max_items", "2")
+        opener = RecordingOpener(_calendar_pages)
+        with mock.patch.object(connectors, "_get_token", return_value=dict(TOKEN)):
+            first = connectors.sync(
+                self.conn, CONNECTOR_ID, now=NOW, home=self.home, opener=opener
+            )
+            state = connectors.get_state(self.conn, CONNECTOR_ID)
+            second = connectors.sync(
+                self.conn, CONNECTOR_ID, now=NOW, home=self.home, opener=opener
+            )
+        self.assertTrue(first["cap_hit"] and first["cap_resumes"])
+        self.assertNotIn("sync_token", state)
+        self.assertIn("calendar_page", state)
+        self.assertEqual(second["items"], 1)
+        self.assertIn("pageToken=page-2", opener.requests[1]["url"])
+        self.assertEqual(
+            connectors.get_state(self.conn, CONNECTOR_ID), {"sync_token": "sync-1"}
+        )
+
+    def test_host_sync_still_uses_the_legacy_seam_without_an_adapter(self):
+        opener = RecordingOpener(_calendar_pages)
+        with mock.patch.dict(
+            connector_adapter._ADAPTERS, {CONNECTOR_ID: None}
+        ), mock.patch.object(connectors, "_get_token", return_value=dict(TOKEN)):
+            result = connectors.sync(
+                self.conn, CONNECTOR_ID, now=NOW, home=self.home, opener=opener
+            )
+        self.assertEqual(result["items"], 3)
+        self.assertEqual(len(opener.requests), 2)
+        self.assertEqual(
+            connectors.get_state(self.conn, CONNECTOR_ID), {"sync_token": "sync-1"}
+        )
+
+    def test_host_sync_and_action_dispatch_through_a_swapped_stub_adapter(self):
+        class StubAdapter(connector_adapter.ConnectorAdapter):
+            connector_id = CONNECTOR_ID
+
+            def __init__(self):
+                self.synced = []
+                self.actions = []
+
+            def manifest(self):
+                return connectors.manifest(CONNECTOR_ID)
+
+            def action_names(self):
+                return ["list_events", "create_event", "move_event", "delete_event"]
+
+            def sync(self, ctx, cursor):
+                self.synced.append((ctx.connector_id, dict(cursor)))
+                return connector_adapter.SyncResult(
+                    [
+                        {
+                            "kind": "calendar",
+                            "external_id": "stub-1",
+                            "payload": {
+                                "title": "Stub",
+                                "start": "2026-12-08T09:00:00Z",
+                                "end": "2026-12-08T10:00:00Z",
+                            },
+                        }
+                    ],
+                    complete=True,
+                    cursor={"stub_cursor": "kept"},
+                )
+
+            def action(self, ctx, name, args):
+                self.actions.append(name)
+                return {"stub": True}
+
+        stub = StubAdapter()
+        opener = RecordingOpener(lambda url, method, call: {"items": []})
+        with mock.patch.dict(
+            connector_adapter._ADAPTERS, {CONNECTOR_ID: stub}
+        ), mock.patch.object(connectors, "_get_token", return_value=dict(TOKEN)):
+            result = connectors.sync(
+                self.conn, CONNECTOR_ID, now=NOW, home=self.home, opener=opener
+            )
+            action = connectors.call_action(
+                self.conn, self.home, CONNECTOR_ID, "list_events", {}, opener=opener
+            )
+        self.assertEqual(stub.synced, [(CONNECTOR_ID, {})])
+        self.assertEqual(result["items"], 1)
+        self.assertEqual(
+            connectors.get_state(self.conn, CONNECTOR_ID), {"stub_cursor": "kept"}
+        )
+        self.assertEqual(stub.actions, ["list_events"])
+        self.assertEqual(action["result"], {"stub": True})
+        # The stub replaced both seams, so the provider was never asked.
+        self.assertEqual(opener.requests, [])
+
+    def test_host_refuses_an_unknown_action_before_the_adapter(self):
+        class RecordingAdapter(connector_adapter.GoogleCalendarAdapter):
+            def __init__(self):
+                self.calls = []
+
+            def action(self, ctx, name, args):
+                self.calls.append(name)
+                return super().action(ctx, name, args)
+
+        recorder = RecordingAdapter()
+        opener = RecordingOpener(lambda url, method, call: {})
+        with mock.patch.dict(
+            connector_adapter._ADAPTERS, {CONNECTOR_ID: recorder}
+        ), mock.patch.object(connectors, "_get_token", return_value=dict(TOKEN)):
+            with self.assertRaises(ValidationError) as caught:
+                connectors.call_action(
+                    self.conn,
+                    self.home,
+                    CONNECTOR_ID,
+                    "ghost_action",
+                    {},
+                    opener=opener,
+                )
+        self.assertEqual(caught.exception.code, "validation_error")
+        self.assertIn("unknown action", str(caught.exception))
+        self.assertEqual(recorder.calls, [])
+        self.assertEqual(opener.requests, [])
+
+    # --- quota -------------------------------------------------------------
+
+    def test_quota_is_charged_per_request_and_refused_before_http(self):
+        connector_governor.ConnectorGovernor(self.conn).set_limits(
+            CONNECTOR_ID,
+            connector_governor.SYNC_ACTION,
+            rpm=2,
+            daily=100,
+            burst=2,
+        )
+        opener = RecordingOpener(_calendar_pages)
+        with mock.patch.object(connectors, "_get_token", return_value=dict(TOKEN)):
+            first = connectors.sync(
+                self.conn, CONNECTOR_ID, now=NOW, home=self.home, opener=opener
+            )
+            calls = len(opener.requests)
+            with self.assertRaises(EgressDenied) as caught:
+                connectors.sync(
+                    self.conn, CONNECTOR_ID, now=NOW, home=self.home, opener=opener
+                )
+        # A two-request pass inside one governed sync is not refused halfway.
+        self.assertEqual(first["items"], 3)
+        self.assertEqual(calls, 2)
+        self.assertEqual(caught.exception.code, "egress_denied")
+        self.assertEqual(len(opener.requests), 2)
+        self.assertNotIn(TOKEN["access_token"], json.dumps(caught.exception.problem()))
+
+    # --- webhook and health ------------------------------------------------
+
+    def test_webhook_envelope_is_shared_and_refuses_tampering(self):
+        body = json.dumps(
+            {"event": "notification", "delivery_id": "delivery-1"}, sort_keys=True
+        ).encode("utf-8")
+        timestamp = int(NOW.timestamp())
+        signature = connector_conformance.connector_adapter_signature(
+            "webhook-secret", body, timestamp
+        )
+        headers = {
+            connector_adapter.TIMESTAMP_HEADER: str(timestamp),
+            connector_adapter.SIGNATURE_HEADER: signature,
+        }
+        adapter = self._adapter()
+        ctx = connector_adapter.ConnectorContext(
+            connector_id=CONNECTOR_ID,
+            http=lambda *args, **kwargs: {},
+            clock=lambda: NOW,
+            webhook_secret="webhook-secret",
+        )
+        event = adapter.verify_webhook(ctx, headers, body)
+        self.assertEqual(event["connector"], CONNECTOR_ID)
+        self.assertTrue(event["verified"])
+        self.assertEqual(event["delivery_id"], "delivery-1")
+        with self.assertRaises(connector_adapter.InvalidWebhookSignature):
+            adapter.verify_webhook(ctx, headers, body + b" ")
+
+    def test_health_reports_a_structured_failure_and_a_healthy_probe(self):
+        def failing(url, method, call):
+            return urllib.error.HTTPError(
+                url,
+                503,
+                "Service Unavailable",
+                {},
+                io.BytesIO(b'{"message":"upstream unavailable"}'),
+            )
+
+        adapter = self._adapter()
+        status = adapter.health(_ctx(RecordingOpener(failing)))
+        self.assertFalse(status["ok"])
+        self.assertEqual(status["connector"], CONNECTOR_ID)
+        self.assertEqual(status["status"], "unhealthy")
+        self.assertEqual(status["checked_at"], NOW.isoformat())
+        self.assertEqual(status["error"]["code"], "provider_error")
+        self.assertNotIn(TOKEN["access_token"], json.dumps(status))
+        healthy_opener = RecordingOpener(lambda url, method, call: {"items": []})
+        healthy = adapter.health(_ctx(healthy_opener))
+        self.assertTrue(healthy["ok"])
+        self.assertEqual(healthy["status"], "healthy")
+        self.assertTrue(healthy_opener.requests[0]["url"].startswith(ENDPOINT + "?"))
+
+
+if __name__ == "__main__":
+    unittest.main()
