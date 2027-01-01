@@ -161,6 +161,35 @@ class CliCheckFailureTest(unittest.TestCase):
         self.assertIn("common.today", err)
 
 
+#: The instant the Today page is pinned to in ``TodayPageLocaleTest`` (#847).
+#: Mid-morning on a mid-month day: with real UTC offsets (UTC-12 … UTC+14) the
+#: local date stays Dec 7 … Dec 8, so the rendered month is December on any
+#: runner.
+FROZEN_MOMENT = datetime(2026, 12, 8, 9, 0, tzinfo=timezone.utc)
+
+
+class FrozenDatetime(datetime):
+    """A ``datetime`` whose ``now()`` always returns :data:`FROZEN_MOMENT`.
+
+    ``daythread.ui`` reads the clock through its module-level ``datetime``
+    name -- ``datetime.now()`` and ``datetime.now(timezone.utc)`` -- and also
+    calls ``fromisoformat``/``combine``/``min`` on it, so the
+    stand-in has to stay a real ``datetime`` class.  Patching that name with a
+    ``datetime`` *instance* reads like a freeze but is not one: ``now`` is a
+    classmethod reached through the instance, so the page keeps reading the
+    wall clock.
+    """
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls.fromtimestamp(FROZEN_MOMENT.timestamp(), tz)
+
+
+def frozen_ui_clock():
+    """Patch ``daythread.ui.datetime`` with :class:`FrozenDatetime`."""
+    return mock.patch.object(ui, "datetime", FrozenDatetime)
+
+
 class TodayPageLocaleTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -174,11 +203,37 @@ class TodayPageLocaleTest(unittest.TestCase):
     def _page(self):
         return ui.today_page(self.conn, "csrf", "nonce")
 
+    def _pinned_day_label(self):
+        """The English label ``i18n.format_weekday_date`` renders for the pinned day."""
+        local_day = FROZEN_MOMENT.astimezone().date()
+        # Why the pinned instant is mid-month: the literal month assertion in
+        # ``test_english_header`` is only honest while the local zone agrees.
+        self.assertEqual(local_day.month, 12)
+        return i18n.format_weekday_date(local_day, "en")
+
     def test_english_header(self):
         set_setting(self.conn, "ui.language", "en")
-        page = self._page()
+        with frozen_ui_clock():
+            page = self._page()
+        # The eyebrow date is the i18n.format_weekday_date label of the pinned
+        # day; the month is still asserted, against a clock that no longer
+        # follows the calendar (#847).
+        self.assertIn(self._pinned_day_label(), page)
         for piece in ("December", "Morning brief", "Nothing scheduled."):
             self.assertIn(piece, page)
+
+    def test_the_freeze_pins_the_clock_the_today_page_reads(self):
+        """#847: a freeze that never reaches ``daythread.ui`` must not pass.
+
+        The regression this guards: ``mock.patch("daythread.ui.datetime",
+        <datetime instance>)`` leaves the wall clock in place, so the rendered
+        month silently follows the calendar again.
+        """
+        set_setting(self.conn, "ui.language", "en")
+        with frozen_ui_clock():
+            self.assertEqual(ui.datetime.now(timezone.utc), FROZEN_MOMENT)
+            page = self._page()
+        self.assertIn(self._pinned_day_label(), page)
 
     def test_chinese_header(self):
         set_setting(self.conn, "ui.language", "zh-CN")
